@@ -1,6 +1,31 @@
-# Instagram Direct — Meta Unified Login
+# Instagram Direct
 
-The CRM uses Meta's **Instagram API with Unified Login** through Facebook Login for Business. The account owner can sign in with Instagram or Facebook. A Facebook Page is not required. This is the setup shown for the existing `UAT CRM` app.
+The backend supports two Meta login flows, chosen with `INSTAGRAM_LOGIN_MODE`:
+
+- `instagram` — **Instagram API with Instagram Login** (Meta marks it legacy, but it still works). The Instagram account owner signs in with the Instagram username and password. No Facebook Page or business portfolio is needed. This is the mode in production, because the `uzautotrailer_official` account sits in a business portfolio whose admin the team cannot reach.
+- `unified` — **Instagram API with Unified Login** (described in the section below). It needs the person who signs in to have access to the business portfolio that holds the Instagram account.
+
+Switching modes means reconnecting Instagram in the CRM: the stored token belongs to one flow only.
+
+## Instagram Login mode (`INSTAGRAM_LOGIN_MODE=instagram`)
+
+Meta app: **UzAuto CRM**, which has **Use cases → Instagram API → API setup with Instagram login**.
+
+1. **Roles → Add People → Instagram Tester → `uzautotrailer_official`.** The account accepts it on instagram.com: **Settings → Website permissions → Apps and websites → Tester invites**. This is needed while the app is in Development mode.
+2. **API setup with Instagram login → 4. Set up Instagram business login:** redirect URL `https://crm-api.uzautotrailer.uz/api/instagram/callback`.
+3. **3. Configure webhooks:** callback `https://crm-api.uzautotrailer.uz/api/instagram/webhook`, verify token = `INSTAGRAM_WEBHOOK_VERIFY_TOKEN`, subscribe to `messages`.
+4. Backend `.env`:
+   - `INSTAGRAM_LOGIN_MODE=instagram`
+   - `INSTAGRAM_APP_ID` — the **Instagram app ID** shown on that page (not the Meta app ID).
+   - `INSTAGRAM_APP_SECRET` — the **Instagram app secret** shown on that page.
+   - `INSTAGRAM_REDIRECT_URI`, `INSTAGRAM_WEBHOOK_VERIFY_TOKEN`, `INSTAGRAM_TOKEN_ENCRYPTION_KEY` as below.
+5. Restart the app, then in the CRM: **Instagram Direct → Instagramni ulash**, sign in as `uzautotrailer_official`, approve.
+
+The token lasts 60 days; the backend refreshes it automatically when fewer than 10 days are left and the inbox is used.
+
+## Unified Login mode (`INSTAGRAM_LOGIN_MODE=unified`)
+
+The CRM can use Meta's **Instagram API with Unified Login** through Facebook Login for Business. The account owner can sign in with Instagram or Facebook. A Facebook Page is not required. This is the setup shown for the existing `UAT CRM` app.
 
 ## Meta app configuration
 

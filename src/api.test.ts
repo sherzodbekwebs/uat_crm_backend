@@ -25,6 +25,40 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal(denied.get('instagram'), 'error'); assert.equal(denied.get('reason'), 'denied'); assert.equal(denied.get('detail'), 'Permissions error');
         assert.equal((await callbackReason('state=x')).get('reason'), 'missing_code');
         assert.equal((await callbackReason('code=x&state=x')).get('reason'), 'config');
+        Object.assign(process.env, { INSTAGRAM_APP_ID: '123', INSTAGRAM_APP_SECRET: 'test-secret', INSTAGRAM_REDIRECT_URI: 'https://crm.test/api/instagram/callback', INSTAGRAM_WEBHOOK_VERIFY_TOKEN: 'verify', INSTAGRAM_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64), INSTAGRAM_LOGIN_MODE: 'instagram' });
+        assert.equal((await req('/instagram/status')).data.setupReady, true);
+        const igUrl = new URL((await req('/instagram/connect')).data.url);
+        assert.equal(igUrl.origin + igUrl.pathname, 'https://www.instagram.com/oauth/authorize');
+        assert.equal(igUrl.searchParams.get('scope'), 'instagram_business_basic,instagram_business_manage_messages');
+        assert.equal(igUrl.searchParams.get('config_id'), null);
+        // Full Instagram Login callback against stubbed Meta endpoints.
+        const realFetch = globalThis.fetch; const metaCalls: string[] = [];
+        globalThis.fetch = (async (input: any, init?: any) => {
+            const url = String(input);
+            if (!/^https:\/\/(api|graph)\.instagram\.com\//.test(url)) return realFetch(input, init);
+            metaCalls.push(url.split('?')[0]);
+            const body = url.startsWith('https://api.instagram.com/oauth/access_token') ? { access_token: 'short-token', user_id: 777 }
+                : url.startsWith('https://graph.instagram.com/access_token') ? { access_token: 'long-token', expires_in: 5184000 }
+                : url.includes('/me') ? { user_id: '777', username: 'uzautotrailer_official' }
+                : { success: true };
+            return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }) as typeof fetch;
+        try {
+            const done = await callbackReason('code=abc&state=' + encodeURIComponent(igUrl.searchParams.get('state') || ''));
+            assert.equal(done.get('instagram'), 'connected', 'reason=' + done.get('reason') + ' detail=' + done.get('detail'));
+            assert.ok(metaCalls.some(u => u.endsWith('/subscribed_apps')));
+        } finally { globalThis.fetch = realFetch; }
+        const igStatus = (await req('/instagram/status')).data;
+        assert.equal(igStatus.connected, true); assert.equal(igStatus.username, 'uzautotrailer_official'); assert.equal(igStatus.webhookSubscribed, true);
+        process.env.INSTAGRAM_LOGIN_MODE = 'unified';
+        const switched = (await req('/instagram/status')).data;
+        assert.equal(switched.setupReady, false); assert.equal(switched.needsReconnect, true); assert.equal(switched.connected, false);
+        await req('/instagram/disconnect', 'POST', {});
+        process.env.INSTAGRAM_CONFIG_ID = '999';
+        const fbUrl = new URL((await req('/instagram/connect')).data.url);
+        assert.equal(fbUrl.origin + fbUrl.pathname, 'https://www.facebook.com/dialog/oauth');
+        assert.equal(fbUrl.searchParams.get('config_id'), '999');
+        for (const key of ['INSTAGRAM_APP_ID', 'INSTAGRAM_APP_SECRET', 'INSTAGRAM_REDIRECT_URI', 'INSTAGRAM_WEBHOOK_VERIFY_TOKEN', 'INSTAGRAM_TOKEN_ENCRYPTION_KEY', 'INSTAGRAM_LOGIN_MODE', 'INSTAGRAM_CONFIG_ID']) delete process.env[key];
         assert.equal((await req('/admin/users')).status,200);
         assert.equal((await req('/admin/users','POST',{username:'short',name:'Short',role:'operator',password:'tiny'})).status,400);
         const staff = await req('/admin/users','POST',{username:'operator2',name:'Operator Two',role:'operator',password:'test-operator-password'});

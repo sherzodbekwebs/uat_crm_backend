@@ -79,10 +79,20 @@ const idSchema = zod_1.z.string().uuid();
 const versionSchema = zod_1.z.number().int().positive();
 const INSTAGRAM_SINGLETON_ID = 1;
 const INSTAGRAM_24_HOURS_MS = 24 * 60 * 60 * 1000;
+function instagramLoginMode() {
+    const value = (process.env.INSTAGRAM_LOGIN_MODE || '').trim().toLowerCase();
+    if (value === 'instagram' || value === 'unified')
+        return value;
+    return process.env.INSTAGRAM_CONFIG_ID ? 'unified' : 'instagram';
+}
+// login_type stored with the token, so a token from the other flow is never used against the wrong API.
+function instagramLoginType(mode = instagramLoginMode()) {
+    return mode === 'instagram' ? 'instagram_login' : 'unified_login';
+}
 function instagramIsConfigured() {
     const key = process.env.INSTAGRAM_TOKEN_ENCRYPTION_KEY || '';
     return Boolean(process.env.INSTAGRAM_APP_ID && process.env.INSTAGRAM_APP_SECRET &&
-        process.env.INSTAGRAM_CONFIG_ID &&
+        (instagramLoginMode() === 'instagram' || process.env.INSTAGRAM_CONFIG_ID) &&
         process.env.INSTAGRAM_REDIRECT_URI && process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN &&
         /^[a-f0-9]{64}$/i.test(key));
 }
@@ -92,10 +102,13 @@ function instagramConfig() {
     const apiVersion = process.env.INSTAGRAM_GRAPH_API_VERSION || 'v27.0';
     if (!/^v\d+\.\d+$/.test(apiVersion))
         throw new common_1.ServiceUnavailableException('Instagram Graph API versiyasi noto‘g‘ri');
+    const mode = instagramLoginMode();
     return {
+        mode,
+        graphBase: (mode === 'instagram' ? 'https://graph.instagram.com/' : 'https://graph.facebook.com/') + apiVersion,
         appId: process.env.INSTAGRAM_APP_ID.trim(),
         appSecret: process.env.INSTAGRAM_APP_SECRET.trim(),
-        configId: process.env.INSTAGRAM_CONFIG_ID.trim(),
+        configId: (process.env.INSTAGRAM_CONFIG_ID || '').trim(),
         instagramAccountId: process.env.INSTAGRAM_ACCOUNT_ID?.trim() || '',
         redirectUri: process.env.INSTAGRAM_REDIRECT_URI.trim(),
         verifyToken: process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN.trim(),
@@ -142,14 +155,39 @@ async function instagramAccount() {
     const result = await database_1.pool.query('SELECT id, ig_user_id, username, access_token_encrypted, token_expires_at, login_type, webhook_subscribed, connected_at FROM instagram_accounts WHERE id = $1', [INSTAGRAM_SINGLETON_ID]);
     return result.rows[0] || null;
 }
+function instagramNeedsReconnect(account) {
+    if (!account)
+        return false;
+    const expiresAt = account.token_expires_at ? new Date(account.token_expires_at).getTime() : 0;
+    return account.login_type !== instagramLoginType() || Boolean(expiresAt && expiresAt <= Date.now());
+}
+const INSTAGRAM_REFRESH_WINDOW_MS = 10 * 24 * 60 * 60 * 1000;
 async function instagramAccessToken(account) {
-    if (account.login_type && account.login_type !== 'unified_login') {
-        throw new common_1.ServiceUnavailableException('Instagram akkauntini Meta Unified Login orqali qayta ulang.');
+    if (account.login_type && account.login_type !== instagramLoginType()) {
+        throw new common_1.ServiceUnavailableException('Instagram ulanish usuli o‘zgargan. Akkauntni qayta ulang.');
     }
-    const token = decryptInstagramToken(account.access_token_encrypted);
+    let token = decryptInstagramToken(account.access_token_encrypted);
     const expiresAt = account.token_expires_at ? new Date(account.token_expires_at).getTime() : 0;
     if (expiresAt && expiresAt <= Date.now()) {
         throw new common_1.ServiceUnavailableException('Instagram sessiyasi tugagan. Akkauntni qayta ulang.');
+    }
+    // Instagram Login tokens last 60 days; refresh them while they are still valid.
+    if (account.login_type === 'instagram_login' && expiresAt && expiresAt - Date.now() < INSTAGRAM_REFRESH_WINDOW_MS) {
+        try {
+            const url = new URL('https://graph.instagram.com/refresh_access_token');
+            url.searchParams.set('grant_type', 'ig_refresh_token');
+            url.searchParams.set('access_token', token);
+            const refreshed = await instagramFetch(url.toString());
+            if (typeof refreshed?.access_token === 'string') {
+                token = refreshed.access_token;
+                const seconds = Number(refreshed.expires_in) || 5184000;
+                await database_1.pool.query('UPDATE instagram_accounts SET access_token_encrypted = $1, token_expires_at = $2 WHERE id = $3', [encryptInstagramToken(token), new Date(Date.now() + seconds * 1000), INSTAGRAM_SINGLETON_ID]);
+            }
+        }
+        catch (error) {
+            // The current token still works until it expires; log and keep using it.
+            console.error('[instagram] token refresh failed:', String(error?.message || error).slice(0, 300));
+        }
     }
     return token;
 }
@@ -182,6 +220,79 @@ async function instagramStep(reason, run) {
             throw error;
         throw new InstagramCallbackError(reason, String(error?.message || error));
     }
+}
+// Instagram Login: short-lived code -> short token -> 60-day token, then the signed-in account itself.
+async function instagramLoginExchange(config, code) {
+    const tokenForm = new URLSearchParams({
+        client_id: config.appId,
+        client_secret: config.appSecret,
+        grant_type: 'authorization_code',
+        redirect_uri: config.redirectUri,
+        code,
+    });
+    const shortToken = await instagramStep('token', () => instagramFetch('https://api.instagram.com/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: tokenForm.toString(),
+    }));
+    if (typeof shortToken?.access_token !== 'string')
+        throw new InstagramCallbackError('token', 'Instagram access token exchange returned no token');
+    const longTokenUrl = new URL('https://graph.instagram.com/access_token');
+    longTokenUrl.searchParams.set('grant_type', 'ig_exchange_token');
+    longTokenUrl.searchParams.set('client_secret', config.appSecret);
+    longTokenUrl.searchParams.set('access_token', shortToken.access_token);
+    const longToken = await instagramStep('token', () => instagramFetch(longTokenUrl.toString()));
+    if (typeof longToken?.access_token !== 'string')
+        throw new InstagramCallbackError('token', 'Instagram long-lived token exchange returned no token');
+    const profileUrl = new URL(config.graphBase + '/me');
+    profileUrl.searchParams.set('fields', 'user_id,username');
+    profileUrl.searchParams.set('access_token', longToken.access_token);
+    const profile = await instagramStep('accounts_api', () => instagramFetch(profileUrl.toString()));
+    const igUserId = String(profile?.user_id || profile?.id || '');
+    if (!igUserId)
+        throw new InstagramCallbackError('accounts_none', 'Instagram did not return the account id');
+    if (config.instagramAccountId && igUserId !== config.instagramAccountId) {
+        throw new InstagramCallbackError('accounts_mismatch', 'Signed-in Instagram account id: ' + igUserId);
+    }
+    const expiresIn = Number(longToken.expires_in) || 5184000;
+    return {
+        accessToken: longToken.access_token,
+        expiresAt: new Date(Date.now() + expiresIn * 1000),
+        igUserId,
+        username: String(profile?.username || 'Instagram account').slice(0, 100),
+    };
+}
+// Unified Login: Business Integration System User token, then the Instagram account shared in the login.
+async function unifiedLoginExchange(config, code) {
+    const tokenUrl = new URL(config.graphBase + '/oauth/access_token');
+    tokenUrl.searchParams.set('client_id', config.appId);
+    tokenUrl.searchParams.set('client_secret', config.appSecret);
+    tokenUrl.searchParams.set('redirect_uri', config.redirectUri);
+    tokenUrl.searchParams.set('code', code);
+    const tokenResult = await instagramStep('token', () => instagramFetch(tokenUrl.toString()));
+    if (typeof tokenResult?.access_token !== 'string')
+        throw new InstagramCallbackError('token', 'Meta access token exchange returned no token');
+    const accessToken = tokenResult.access_token;
+    const accountsUrl = new URL(config.graphBase + '/me/assigned_instagram_accounts');
+    accountsUrl.searchParams.set('fields', 'id,username');
+    accountsUrl.searchParams.set('access_token', accessToken);
+    const accountResult = await instagramStep('accounts_api', () => instagramFetch(accountsUrl.toString()));
+    const instagramAccounts = Array.isArray(accountResult?.data) ? accountResult.data : [];
+    if (!instagramAccounts.length)
+        throw new InstagramCallbackError('accounts_none', 'Meta login shared no Instagram account');
+    const profile = config.instagramAccountId
+        ? instagramAccounts.find((item) => String(item?.id || '') === config.instagramAccountId)
+        : instagramAccounts.length === 1 ? instagramAccounts[0] : null;
+    if (!profile?.id) {
+        throw new InstagramCallbackError(config.instagramAccountId ? 'accounts_mismatch' : 'accounts_many', 'Shared Instagram account ids: ' + instagramAccounts.map((item) => String(item?.id || '?')).join(','));
+    }
+    const expiresIn = Number(tokenResult.expires_in);
+    return {
+        accessToken,
+        expiresAt: Number.isFinite(expiresIn) && expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000) : null,
+        igUserId: String(profile.id),
+        username: String(profile.username || 'Instagram account').slice(0, 100),
+    };
 }
 async function persistInstagramWebhookEvent(entry, event) {
     const accountId = String(entry?.id || '');
@@ -331,8 +442,7 @@ let ApiController = class ApiController {
     // ----------------------------------------
     async instagramStatus() {
         const account = await instagramAccount();
-        const expiresAt = account?.token_expires_at ? new Date(account.token_expires_at).getTime() : 0;
-        const needsReconnect = Boolean(account && (account.login_type !== 'unified_login' || (expiresAt && expiresAt <= Date.now())));
+        const needsReconnect = instagramNeedsReconnect(account);
         if (account && !needsReconnect) {
             try {
                 await instagramAccessToken(account);
@@ -355,6 +465,16 @@ let ApiController = class ApiController {
             throw new common_1.ForbiddenException('Instagram akkauntini faqat administrator ulashi mumkin');
         const config = instagramConfig();
         const state = await this.jwt.signAsync({ sub: req.user.id, purpose: 'instagram-connect' }, { expiresIn: '10m' });
+        if (config.mode === 'instagram') {
+            const url = new URL('https://www.instagram.com/oauth/authorize');
+            url.searchParams.set('force_reauth', 'true');
+            url.searchParams.set('client_id', config.appId);
+            url.searchParams.set('redirect_uri', config.redirectUri);
+            url.searchParams.set('response_type', 'code');
+            url.searchParams.set('scope', 'instagram_business_basic,instagram_business_manage_messages');
+            url.searchParams.set('state', state);
+            return { url: url.toString() };
+        }
         const url = new URL('https://www.facebook.com/dialog/oauth');
         url.searchParams.set('client_id', config.appId);
         url.searchParams.set('config_id', config.configId);
@@ -382,35 +502,12 @@ let ApiController = class ApiController {
             const user = await instagramStep('state', () => database_1.pool.query('SELECT id FROM users WHERE id = $1', [userId]));
             if (!user.rowCount)
                 throw new InstagramCallbackError('state', 'State user no longer exists');
-            const tokenUrl = new URL('https://graph.facebook.com/' + config.apiVersion + '/oauth/access_token');
-            tokenUrl.searchParams.set('client_id', config.appId);
-            tokenUrl.searchParams.set('client_secret', config.appSecret);
-            tokenUrl.searchParams.set('redirect_uri', config.redirectUri);
-            tokenUrl.searchParams.set('code', code);
-            const tokenResult = await instagramStep('token', () => instagramFetch(tokenUrl.toString()));
-            if (typeof tokenResult?.access_token !== 'string')
-                throw new InstagramCallbackError('token', 'Meta access token exchange returned no token');
-            const accessToken = tokenResult.access_token;
-            const accountsUrl = new URL('https://graph.facebook.com/' + config.apiVersion + '/me/assigned_instagram_accounts');
-            accountsUrl.searchParams.set('fields', 'id,username');
-            accountsUrl.searchParams.set('access_token', accessToken);
-            const accountResult = await instagramStep('accounts_api', () => instagramFetch(accountsUrl.toString()));
-            const instagramAccounts = Array.isArray(accountResult?.data) ? accountResult.data : [];
-            if (!instagramAccounts.length)
-                throw new InstagramCallbackError('accounts_none', 'Meta login shared no Instagram account');
-            const profile = config.instagramAccountId
-                ? instagramAccounts.find((item) => String(item?.id || '') === config.instagramAccountId)
-                : instagramAccounts.length === 1 ? instagramAccounts[0] : null;
-            if (!profile?.id) {
-                throw new InstagramCallbackError(config.instagramAccountId ? 'accounts_mismatch' : 'accounts_many', 'Shared Instagram account ids: ' + instagramAccounts.map((item) => String(item?.id || '?')).join(','));
-            }
-            const igUserId = String(profile.id);
-            const username = String(profile.username || 'Instagram account').slice(0, 100);
-            const expiresIn = Number(tokenResult.expires_in);
-            const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000) : null;
+            const { accessToken, expiresAt, igUserId, username } = config.mode === 'instagram'
+                ? await instagramLoginExchange(config, code)
+                : await unifiedLoginExchange(config, code);
             let webhookSubscribed = false;
             try {
-                const subscribeUrl = new URL('https://graph.facebook.com/' + config.apiVersion + '/' + encodeURIComponent(igUserId) + '/subscribed_apps');
+                const subscribeUrl = new URL(config.graphBase + '/' + encodeURIComponent(igUserId) + '/subscribed_apps');
                 subscribeUrl.searchParams.set('subscribed_fields', 'messages');
                 const subscription = await instagramFetch(subscribeUrl.toString(), {
                     method: 'POST',
@@ -425,7 +522,7 @@ let ApiController = class ApiController {
                 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW()) ' +
                 'ON CONFLICT (id) DO UPDATE SET ig_user_id = EXCLUDED.ig_user_id, username = EXCLUDED.username, ' +
                 'access_token_encrypted = EXCLUDED.access_token_encrypted, token_expires_at = EXCLUDED.token_expires_at, ' +
-                'login_type = EXCLUDED.login_type, webhook_subscribed = EXCLUDED.webhook_subscribed, connected_by = EXCLUDED.connected_by, connected_at = NOW()', [INSTAGRAM_SINGLETON_ID, igUserId, username, encryptInstagramToken(accessToken), expiresAt, 'unified_login', webhookSubscribed, userId]));
+                'login_type = EXCLUDED.login_type, webhook_subscribed = EXCLUDED.webhook_subscribed, connected_by = EXCLUDED.connected_by, connected_at = NOW()', [INSTAGRAM_SINGLETON_ID, igUserId, username, encryptInstagramToken(accessToken), expiresAt, instagramLoginType(config.mode), webhookSubscribed, userId]));
             return res.redirect(302, instagramFrontendRedirect('connected', webhookSubscribed ? '' : 'check'));
         }
         catch (error) {
@@ -475,7 +572,7 @@ let ApiController = class ApiController {
             throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
         const config = instagramConfig();
         const accessToken = await instagramAccessToken(account);
-        const sendUrl = 'https://graph.facebook.com/' + config.apiVersion + '/' + encodeURIComponent(conversation.ig_user_id) + '/messages';
+        const sendUrl = config.graphBase + '/' + encodeURIComponent(conversation.ig_user_id) + '/messages';
         let sent;
         try {
             sent = await instagramFetch(sendUrl, {

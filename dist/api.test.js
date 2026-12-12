@@ -41,6 +41,50 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal(denied.get('detail'), 'Permissions error');
         strict_1.default.equal((await callbackReason('state=x')).get('reason'), 'missing_code');
         strict_1.default.equal((await callbackReason('code=x&state=x')).get('reason'), 'config');
+        Object.assign(process.env, { INSTAGRAM_APP_ID: '123', INSTAGRAM_APP_SECRET: 'test-secret', INSTAGRAM_REDIRECT_URI: 'https://crm.test/api/instagram/callback', INSTAGRAM_WEBHOOK_VERIFY_TOKEN: 'verify', INSTAGRAM_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64), INSTAGRAM_LOGIN_MODE: 'instagram' });
+        strict_1.default.equal((await req('/instagram/status')).data.setupReady, true);
+        const igUrl = new URL((await req('/instagram/connect')).data.url);
+        strict_1.default.equal(igUrl.origin + igUrl.pathname, 'https://www.instagram.com/oauth/authorize');
+        strict_1.default.equal(igUrl.searchParams.get('scope'), 'instagram_business_basic,instagram_business_manage_messages');
+        strict_1.default.equal(igUrl.searchParams.get('config_id'), null);
+        // Full Instagram Login callback against stubbed Meta endpoints.
+        const realFetch = globalThis.fetch;
+        const metaCalls = [];
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input);
+            if (!/^https:\/\/(api|graph)\.instagram\.com\//.test(url))
+                return realFetch(input, init);
+            metaCalls.push(url.split('?')[0]);
+            const body = url.startsWith('https://api.instagram.com/oauth/access_token') ? { access_token: 'short-token', user_id: 777 }
+                : url.startsWith('https://graph.instagram.com/access_token') ? { access_token: 'long-token', expires_in: 5184000 }
+                    : url.includes('/me') ? { user_id: '777', username: 'uzautotrailer_official' }
+                        : { success: true };
+            return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        });
+        try {
+            const done = await callbackReason('code=abc&state=' + encodeURIComponent(igUrl.searchParams.get('state') || ''));
+            strict_1.default.equal(done.get('instagram'), 'connected', 'reason=' + done.get('reason') + ' detail=' + done.get('detail'));
+            strict_1.default.ok(metaCalls.some(u => u.endsWith('/subscribed_apps')));
+        }
+        finally {
+            globalThis.fetch = realFetch;
+        }
+        const igStatus = (await req('/instagram/status')).data;
+        strict_1.default.equal(igStatus.connected, true);
+        strict_1.default.equal(igStatus.username, 'uzautotrailer_official');
+        strict_1.default.equal(igStatus.webhookSubscribed, true);
+        process.env.INSTAGRAM_LOGIN_MODE = 'unified';
+        const switched = (await req('/instagram/status')).data;
+        strict_1.default.equal(switched.setupReady, false);
+        strict_1.default.equal(switched.needsReconnect, true);
+        strict_1.default.equal(switched.connected, false);
+        await req('/instagram/disconnect', 'POST', {});
+        process.env.INSTAGRAM_CONFIG_ID = '999';
+        const fbUrl = new URL((await req('/instagram/connect')).data.url);
+        strict_1.default.equal(fbUrl.origin + fbUrl.pathname, 'https://www.facebook.com/dialog/oauth');
+        strict_1.default.equal(fbUrl.searchParams.get('config_id'), '999');
+        for (const key of ['INSTAGRAM_APP_ID', 'INSTAGRAM_APP_SECRET', 'INSTAGRAM_REDIRECT_URI', 'INSTAGRAM_WEBHOOK_VERIFY_TOKEN', 'INSTAGRAM_TOKEN_ENCRYPTION_KEY', 'INSTAGRAM_LOGIN_MODE', 'INSTAGRAM_CONFIG_ID'])
+            delete process.env[key];
         strict_1.default.equal((await req('/admin/users')).status, 200);
         strict_1.default.equal((await req('/admin/users', 'POST', { username: 'short', name: 'Short', role: 'operator', password: 'tiny' })).status, 400);
         const staff = await req('/admin/users', 'POST', { username: 'operator2', name: 'Operator Two', role: 'operator', password: 'test-operator-password' });
