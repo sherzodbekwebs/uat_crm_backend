@@ -27,6 +27,7 @@ import {
   InternalServerErrorException,
   Inject,
   HttpException,
+  Header,
 } from '@nestjs/common';
 
 import { NestFactory } from '@nestjs/core';
@@ -39,6 +40,7 @@ import { z } from 'zod';
 
 import { pool } from './database';
 import { leadSchema, normalizeProducts } from './validation';
+import { PRIVACY_HTML, DATA_DELETION_HTML } from './legal';
 
 // ========================================
 // 1. ENVIRONMENT VALIDATION
@@ -536,6 +538,18 @@ class ApiController {
   // HEALTH CHECK
   // GET /api/health
   // ----------------------------------------
+
+  @Get('privacy')
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  privacyPolicy() {
+    return PRIVACY_HTML;
+  }
+
+  @Get('data-deletion')
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  dataDeletion() {
+    return DATA_DELETION_HTML;
+  }
 
   @Get('health')
   async health() {

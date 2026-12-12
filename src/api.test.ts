@@ -20,6 +20,11 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/auth/login', 'POST', { username: 'admin', password: 'bad' })).status, 401);
         const auth = await req('/auth/login', 'POST', { username: 'admin', password: 'test-password' }); assert.equal(auth.status, 201); token = auth.data.token;
         const adminToken = token;
+        for (const legalPath of ['/privacy', '/data-deletion']) {
+            const page = await fetch(base + legalPath);
+            assert.equal(page.status, 200); assert.match(page.headers.get('content-type') || '', /text\/html/);
+            assert.match(await page.text(), /info@trailer\.uz/);
+        }
         async function callbackReason(query: string) { const r = await fetch(base + '/instagram/callback?' + query, { redirect: 'manual' }); assert.equal(r.status, 302); return new URL(r.headers.get('location') || '').searchParams; }
         const denied = await callbackReason('error=access_denied&error_reason=user_denied&error_description=Permissions+error');
         assert.equal(denied.get('instagram'), 'error'); assert.equal(denied.get('reason'), 'denied'); assert.equal(denied.get('detail'), 'Permissions error');

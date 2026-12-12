@@ -28,6 +28,7 @@ const node_crypto_1 = require("node:crypto");
 const zod_1 = require("zod");
 const database_1 = require("./database");
 const validation_1 = require("./validation");
+const legal_1 = require("./legal");
 // ========================================
 // 1. ENVIRONMENT VALIDATION
 // ========================================
@@ -424,6 +425,12 @@ let ApiController = class ApiController {
     // HEALTH CHECK
     // GET /api/health
     // ----------------------------------------
+    privacyPolicy() {
+        return legal_1.PRIVACY_HTML;
+    }
+    dataDeletion() {
+        return legal_1.DATA_DELETION_HTML;
+    }
     async health() {
         try {
             await database_1.pool.query('SELECT 1');
@@ -892,6 +899,20 @@ let ApiController = class ApiController {
         }
     }
 };
+__decorate([
+    (0, common_1.Get)('privacy'),
+    (0, common_1.Header)('Content-Type', 'text/html; charset=utf-8'),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", void 0)
+], ApiController.prototype, "privacyPolicy", null);
+__decorate([
+    (0, common_1.Get)('data-deletion'),
+    (0, common_1.Header)('Content-Type', 'text/html; charset=utf-8'),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", void 0)
+], ApiController.prototype, "dataDeletion", null);
 __decorate([
     (0, common_1.Get)('health'),
     __metadata("design:type", Function),

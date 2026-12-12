@@ -34,6 +34,12 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal(auth.status, 201);
         token = auth.data.token;
         const adminToken = token;
+        for (const legalPath of ['/privacy', '/data-deletion']) {
+            const page = await fetch(base + legalPath);
+            strict_1.default.equal(page.status, 200);
+            strict_1.default.match(page.headers.get('content-type') || '', /text\/html/);
+            strict_1.default.match(await page.text(), /info@trailer\.uz/);
+        }
         async function callbackReason(query) { const r = await fetch(base + '/instagram/callback?' + query, { redirect: 'manual' }); strict_1.default.equal(r.status, 302); return new URL(r.headers.get('location') || '').searchParams; }
         const denied = await callbackReason('error=access_denied&error_reason=user_denied&error_description=Permissions+error');
         strict_1.default.equal(denied.get('instagram'), 'error');
