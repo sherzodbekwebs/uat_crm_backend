@@ -206,12 +206,27 @@ async function instagramAccessToken(account: any) {
   return token;
 }
 
-function instagramFrontendRedirect(result: string, webhook: string) {
+function instagramFrontendRedirect(result: string, webhook: string, reason = '', detail = '') {
   const origin = (process.env.FRONTEND_ORIGIN || 'http://localhost:5173').split(',')[0].trim().replace(/\/+$/, '');
   const url = new URL('/', origin);
   url.searchParams.set('instagram', result);
   if (webhook) url.searchParams.set('webhook', webhook);
+  if (reason) url.searchParams.set('reason', reason);
+  if (detail) url.searchParams.set('detail', detail.slice(0, 300));
   return url.toString();
+}
+
+class InstagramCallbackError extends Error {
+  constructor(readonly reason: string, message: string) { super(message); }
+}
+
+// Runs one callback step; any failure is tagged with a reason code the CRM can show.
+async function instagramStep<T>(reason: string, run: () => Promise<T>): Promise<T> {
+  try { return await run(); }
+  catch (error: any) {
+    if (error instanceof InstagramCallbackError) throw error;
+    throw new InstagramCallbackError(reason, String(error?.message || error));
+  }
 }
 
 async function persistInstagramWebhookEvent(entry: any, event: any) {
@@ -460,36 +475,44 @@ class ApiController {
   }
 
   @Get('instagram/callback')
-  async instagramCallback(@Query('code') code: string, @Query('state') state: string, @Query('error') oauthError: string, @Res() res: any) {
-    if (oauthError || !code || !state) return res.redirect(302, instagramFrontendRedirect('error', ''));
+  async instagramCallback(@Query('code') code: string, @Query('state') state: string, @Query('error') oauthError: string, @Query('error_reason') oauthErrorReason: string, @Query('error_description') oauthErrorDescription: string, @Res() res: any) {
+    if (oauthError) {
+      console.error('[instagram] Meta login returned an error:', String(oauthError).slice(0, 80), String(oauthErrorReason || '').slice(0, 80), String(oauthErrorDescription || '').slice(0, 300));
+      return res.redirect(302, instagramFrontendRedirect('error', '', oauthErrorReason === 'user_denied' ? 'denied' : 'meta_login', String(oauthErrorDescription || oauthError)));
+    }
+    if (!code || !state) return res.redirect(302, instagramFrontendRedirect('error', '', 'missing_code'));
     try {
-      const config = instagramConfig();
-      const claims: any = await this.jwt.verifyAsync(state);
+      const config = await instagramStep('config', async () => instagramConfig());
+      const claims: any = await instagramStep('state', () => this.jwt.verifyAsync(state));
       const userId = Number(claims?.sub);
       if (claims?.purpose !== 'instagram-connect' || !Number.isSafeInteger(userId) || userId < 1) {
-        return res.redirect(302, instagramFrontendRedirect('error', ''));
+        throw new InstagramCallbackError('state', 'State is not an Instagram connect state');
       }
-      const user = await pool.query('SELECT id FROM users WHERE id = $1', [userId]);
-      if (!user.rowCount) return res.redirect(302, instagramFrontendRedirect('error', ''));
+      const user = await instagramStep('state', () => pool.query('SELECT id FROM users WHERE id = $1', [userId]));
+      if (!user.rowCount) throw new InstagramCallbackError('state', 'State user no longer exists');
 
       const tokenUrl = new URL('https://graph.facebook.com/' + config.apiVersion + '/oauth/access_token');
       tokenUrl.searchParams.set('client_id', config.appId);
       tokenUrl.searchParams.set('client_secret', config.appSecret);
       tokenUrl.searchParams.set('redirect_uri', config.redirectUri);
       tokenUrl.searchParams.set('code', code);
-      const tokenResult: any = await instagramFetch(tokenUrl.toString());
-      if (typeof tokenResult?.access_token !== 'string') throw new Error('Meta access token exchange failed');
+      const tokenResult: any = await instagramStep('token', () => instagramFetch(tokenUrl.toString()));
+      if (typeof tokenResult?.access_token !== 'string') throw new InstagramCallbackError('token', 'Meta access token exchange returned no token');
       const accessToken = tokenResult.access_token;
 
       const accountsUrl = new URL('https://graph.facebook.com/' + config.apiVersion + '/me/assigned_instagram_accounts');
       accountsUrl.searchParams.set('fields', 'id,username');
       accountsUrl.searchParams.set('access_token', accessToken);
-      const accountResult: any = await instagramFetch(accountsUrl.toString());
+      const accountResult: any = await instagramStep('accounts_api', () => instagramFetch(accountsUrl.toString()));
       const instagramAccounts = Array.isArray(accountResult?.data) ? accountResult.data : [];
+      if (!instagramAccounts.length) throw new InstagramCallbackError('accounts_none', 'Meta login shared no Instagram account');
       const profile = config.instagramAccountId
         ? instagramAccounts.find((item: any) => String(item?.id || '') === config.instagramAccountId)
         : instagramAccounts.length === 1 ? instagramAccounts[0] : null;
-      if (!profile?.id) throw new Error('The configured Instagram account was not shared with this app');
+      if (!profile?.id) {
+        throw new InstagramCallbackError(config.instagramAccountId ? 'accounts_mismatch' : 'accounts_many',
+          'Shared Instagram account ids: ' + instagramAccounts.map((item: any) => String(item?.id || '?')).join(','));
+      }
       const igUserId = String(profile.id);
       const username = String(profile.username || 'Instagram account').slice(0, 100);
       const expiresIn = Number(tokenResult.expires_in);
@@ -507,17 +530,21 @@ class ApiController {
         webhookSubscribed = false;
       }
 
-      await pool.query(
+      await instagramStep('save', () => pool.query(
         'INSERT INTO instagram_accounts (id, ig_user_id, username, access_token_encrypted, token_expires_at, login_type, webhook_subscribed, connected_by, connected_at) ' +
         'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW()) ' +
         'ON CONFLICT (id) DO UPDATE SET ig_user_id = EXCLUDED.ig_user_id, username = EXCLUDED.username, ' +
         'access_token_encrypted = EXCLUDED.access_token_encrypted, token_expires_at = EXCLUDED.token_expires_at, ' +
         'login_type = EXCLUDED.login_type, webhook_subscribed = EXCLUDED.webhook_subscribed, connected_by = EXCLUDED.connected_by, connected_at = NOW()',
         [INSTAGRAM_SINGLETON_ID, igUserId, username, encryptInstagramToken(accessToken), expiresAt, 'unified_login', webhookSubscribed, userId],
-      );
+      ));
       return res.redirect(302, instagramFrontendRedirect('connected', webhookSubscribed ? '' : 'check'));
-    } catch {
-      return res.redirect(302, instagramFrontendRedirect('error', ''));
+    } catch (error: any) {
+      const reason = error instanceof InstagramCallbackError ? error.reason : 'unknown';
+      // Meta error texts carry no tokens; they are what an admin needs to fix the app setup.
+      const detail = String(error?.message || error).slice(0, 300);
+      console.error('[instagram] callback failed at', reason + ':', detail);
+      return res.redirect(302, instagramFrontendRedirect('error', '', reason, detail));
     }
   }
 

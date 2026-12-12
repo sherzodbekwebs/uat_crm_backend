@@ -34,6 +34,13 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal(auth.status, 201);
         token = auth.data.token;
         const adminToken = token;
+        async function callbackReason(query) { const r = await fetch(base + '/instagram/callback?' + query, { redirect: 'manual' }); strict_1.default.equal(r.status, 302); return new URL(r.headers.get('location') || '').searchParams; }
+        const denied = await callbackReason('error=access_denied&error_reason=user_denied&error_description=Permissions+error');
+        strict_1.default.equal(denied.get('instagram'), 'error');
+        strict_1.default.equal(denied.get('reason'), 'denied');
+        strict_1.default.equal(denied.get('detail'), 'Permissions error');
+        strict_1.default.equal((await callbackReason('state=x')).get('reason'), 'missing_code');
+        strict_1.default.equal((await callbackReason('code=x&state=x')).get('reason'), 'config');
         strict_1.default.equal((await req('/admin/users')).status, 200);
         strict_1.default.equal((await req('/admin/users', 'POST', { username: 'short', name: 'Short', role: 'operator', password: 'tiny' })).status, 400);
         const staff = await req('/admin/users', 'POST', { username: 'operator2', name: 'Operator Two', role: 'operator', password: 'test-operator-password' });

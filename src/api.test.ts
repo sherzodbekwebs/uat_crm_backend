@@ -20,6 +20,11 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/auth/login', 'POST', { username: 'admin', password: 'bad' })).status, 401);
         const auth = await req('/auth/login', 'POST', { username: 'admin', password: 'test-password' }); assert.equal(auth.status, 201); token = auth.data.token;
         const adminToken = token;
+        async function callbackReason(query: string) { const r = await fetch(base + '/instagram/callback?' + query, { redirect: 'manual' }); assert.equal(r.status, 302); return new URL(r.headers.get('location') || '').searchParams; }
+        const denied = await callbackReason('error=access_denied&error_reason=user_denied&error_description=Permissions+error');
+        assert.equal(denied.get('instagram'), 'error'); assert.equal(denied.get('reason'), 'denied'); assert.equal(denied.get('detail'), 'Permissions error');
+        assert.equal((await callbackReason('state=x')).get('reason'), 'missing_code');
+        assert.equal((await callbackReason('code=x&state=x')).get('reason'), 'config');
         assert.equal((await req('/admin/users')).status,200);
         assert.equal((await req('/admin/users','POST',{username:'short',name:'Short',role:'operator',password:'tiny'})).status,400);
         const staff = await req('/admin/users','POST',{username:'operator2',name:'Operator Two',role:'operator',password:'test-operator-password'});
