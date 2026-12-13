@@ -328,12 +328,12 @@ async function persistInstagramWebhookEvent(entry, event) {
     try {
         await client.query('BEGIN');
         const conversation = await client.query('INSERT INTO instagram_conversations (ig_user_id, sender_id, sender_username, last_message_text, last_message_at, last_inbound_at) ' +
-            'VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 = \'inbound\' THEN $5 ELSE NULL END) ' +
+            'VALUES ($1::text, $2::text, $3::text, $4::text, $5::timestamptz, CASE WHEN $6::text = \'inbound\' THEN $5::timestamptz ELSE NULL END) ' +
             'ON CONFLICT (ig_user_id, sender_id) DO UPDATE SET ' +
             'sender_username = COALESCE(NULLIF(EXCLUDED.sender_username, \'\'), instagram_conversations.sender_username), ' +
             'last_message_text = EXCLUDED.last_message_text, ' +
             'last_message_at = GREATEST(instagram_conversations.last_message_at, EXCLUDED.last_message_at), ' +
-            'last_inbound_at = CASE WHEN $6 = \'inbound\' THEN GREATEST(COALESCE(instagram_conversations.last_inbound_at, EXCLUDED.last_inbound_at), EXCLUDED.last_inbound_at) ELSE instagram_conversations.last_inbound_at END, ' +
+            'last_inbound_at = CASE WHEN $6::text = \'inbound\' THEN GREATEST(COALESCE(instagram_conversations.last_inbound_at, EXCLUDED.last_inbound_at), EXCLUDED.last_inbound_at) ELSE instagram_conversations.last_inbound_at END, ' +
             'updated_at = NOW() RETURNING id', [accountId, customerId, echo ? '' : String(event?.sender?.username || '').slice(0, 100), lastText, sentAt, direction]);
         const inserted = await client.query('INSERT INTO instagram_messages (conversation_id, external_message_id, direction, message_text, attachments, sent_at) ' +
             'VALUES ($1, $2, $3, $4, $5::jsonb, $6) ON CONFLICT (external_message_id) DO NOTHING RETURNING id', [conversation.rows[0].id, externalId, direction, text, JSON.stringify(attachments), sentAt]);
