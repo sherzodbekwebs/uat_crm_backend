@@ -436,6 +436,39 @@ async function traceInstagramWebhook(trace) {
         console.error('[instagram] trace write failed:', String(error?.message || error).slice(0, 200));
     }
 }
+// Media fetch outcomes, so an admin can see why a photo or video does not open.
+// Holds no links or tokens: only hosts, statuses and content types.
+const INSTAGRAM_MEDIA_TRACE_FILE = INSTAGRAM_TRACE_FILE.replace(/\.log$/, '') + '-media.log';
+async function traceInstagramMedia(entry) {
+    const line = JSON.stringify({ at: new Date().toISOString(), ...entry });
+    console.log('[instagram] media', line);
+    try {
+        const fs = require('node:fs/promises');
+        await fs.appendFile(INSTAGRAM_MEDIA_TRACE_FILE, line + '\n');
+        if ((await fs.stat(INSTAGRAM_MEDIA_TRACE_FILE)).size > 64 * 1024) {
+            const lines = (await fs.readFile(INSTAGRAM_MEDIA_TRACE_FILE, 'utf8')).trim().split('\n');
+            await fs.writeFile(INSTAGRAM_MEDIA_TRACE_FILE, lines.slice(-50).join('\n') + '\n');
+        }
+    }
+    catch { }
+}
+async function readInstagramMediaTraces() {
+    try {
+        const text = await require('node:fs/promises').readFile(INSTAGRAM_MEDIA_TRACE_FILE, 'utf8');
+        return text.trim().split('\n').filter(Boolean).slice(-20).reverse().map(line => JSON.parse(line));
+    }
+    catch {
+        return [];
+    }
+}
+function hostOf(value) {
+    try {
+        return new URL(value).hostname;
+    }
+    catch {
+        return 'invalid';
+    }
+}
 async function readInstagramWebhookTraces() {
     try {
         const text = await require('node:fs/promises').readFile(INSTAGRAM_TRACE_FILE, 'utf8');
@@ -673,24 +706,35 @@ let ApiController = class ApiController {
             throw new common_1.NotFoundException('Instagram xabari topilmadi');
         const attachments = Array.isArray(rows[0].attachments) ? rows[0].attachments : [];
         const url = attachments[index]?.url;
-        if (typeof url !== 'string' || !isMetaMediaUrl(url))
+        const base = { messageId: id, index, type: attachments[index]?.type || null, host: typeof url === 'string' ? hostOf(url) : null };
+        if (typeof url !== 'string' || !isMetaMediaUrl(url)) {
+            await traceInstagramMedia({ ...base, result: 'not_meta_url' });
             throw new common_1.NotFoundException('Media topilmadi');
+        }
         let upstream;
         try {
             upstream = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'Mozilla/5.0 (UzAuto CRM media)' } });
         }
-        catch {
+        catch (error) {
+            await traceInstagramMedia({ ...base, result: 'fetch_error', error: String(error?.message || error).slice(0, 120) });
             throw new common_1.ServiceUnavailableException('Media Meta serveridan yuklanmadi');
         }
+        const size = Number(upstream.headers.get('content-length') || 0);
+        const type = upstream.headers.get('content-type') || 'application/octet-stream';
+        const seen = { ...base, status: upstream.status, contentType: type, size, finalHost: hostOf(upstream.url) };
         if (!upstream.ok || !upstream.body || !isMetaMediaUrl(upstream.url)) {
+            await traceInstagramMedia({ ...seen, result: 'upstream_refused' });
             throw new common_1.HttpException('Media muddati tugagan yoki o‘chirilgan', 410);
         }
-        const size = Number(upstream.headers.get('content-length') || 0);
-        if (size > INSTAGRAM_MEDIA_MAX_BYTES)
+        if (size > INSTAGRAM_MEDIA_MAX_BYTES) {
+            await traceInstagramMedia({ ...seen, result: 'too_large' });
             throw new common_1.HttpException('Media juda katta', 413);
-        const type = upstream.headers.get('content-type') || 'application/octet-stream';
-        if (!/^(image|video|audio)\//.test(type))
+        }
+        if (!/^(image|video|audio)\//.test(type)) {
+            await traceInstagramMedia({ ...seen, result: 'not_media' });
             throw new common_1.HttpException('Bu turdagi media ko‘rsatilmaydi', 415);
+        }
+        await traceInstagramMedia({ ...seen, result: 'streamed' });
         res.setHeader('Content-Type', type);
         if (size)
             res.setHeader('Content-Length', String(size));
@@ -805,6 +849,7 @@ let ApiController = class ApiController {
             webhookSubscribed: Boolean(account?.webhook_subscribed),
             extraSecrets: instagramWebhookSecrets().length - 1,
             deliveries: await readInstagramWebhookTraces(),
+            media: await readInstagramMediaTraces(),
         };
     }
     // ----------------------------------------
