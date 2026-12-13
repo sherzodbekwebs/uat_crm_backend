@@ -255,6 +255,18 @@ async function fillInstagramUsernames(rows: { senderId: string; username?: strin
   return found;
 }
 
+const INSTAGRAM_MEDIA_MAX_BYTES = 60 * 1024 * 1024;
+const META_MEDIA_HOSTS = ['fbsbx.com', 'fbcdn.net', 'cdninstagram.com', 'instagram.com'];
+function isMetaMediaUrl(value: string) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === 'https:' && META_MEDIA_HOSTS.some(base => host === base || host.endsWith('.' + base));
+  } catch {
+    return false;
+  }
+}
+
 function instagramNeedsReconnect(account: any) {
   if (!account) return false;
   const expiresAt = account.token_expires_at ? new Date(account.token_expires_at).getTime() : 0;
@@ -790,6 +802,39 @@ class ApiController {
       [id],
     );
     return rows.reverse();
+  }
+
+  // Meta's media hosts refuse to be embedded in other sites, so the inbox loads photos and
+  // videos through here. Only Meta hosts are fetched, and only links stored with a message.
+  @Get('instagram/messages/:id/attachments/:index')
+  @UseGuards(AuthGuard)
+  async instagramAttachment(@Param('id') rawId: string, @Param('index') rawIndex: string, @Res() res: any) {
+    const id = parse(z.coerce.number().int().positive(), rawId);
+    const index = parse(z.coerce.number().int().min(0).max(9), rawIndex);
+    const { rows } = await pool.query('SELECT attachments FROM instagram_messages WHERE id = $1', [id]);
+    if (!rows[0]) throw new NotFoundException('Instagram xabari topilmadi');
+    const attachments = Array.isArray(rows[0].attachments) ? rows[0].attachments : [];
+    const url = attachments[index]?.url;
+    if (typeof url !== 'string' || !isMetaMediaUrl(url)) throw new NotFoundException('Media topilmadi');
+    let upstream: Response;
+    try {
+      upstream = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'Mozilla/5.0 (UzAuto CRM media)' } });
+    } catch {
+      throw new ServiceUnavailableException('Media Meta serveridan yuklanmadi');
+    }
+    if (!upstream.ok || !upstream.body || !isMetaMediaUrl(upstream.url)) {
+      throw new HttpException('Media muddati tugagan yoki o‘chirilgan', 410);
+    }
+    const size = Number(upstream.headers.get('content-length') || 0);
+    if (size > INSTAGRAM_MEDIA_MAX_BYTES) throw new HttpException('Media juda katta', 413);
+    const type = upstream.headers.get('content-type') || 'application/octet-stream';
+    if (!/^(image|video|audio)\//.test(type)) throw new HttpException('Bu turdagi media ko‘rsatilmaydi', 415);
+    res.setHeader('Content-Type', type);
+    if (size) res.setHeader('Content-Length', String(size));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const { Readable } = require('node:stream');
+    Readable.fromWeb(upstream.body as any).on('error', () => res.destroy()).pipe(res);
   }
 
   @Post('instagram/conversations/:id/messages')

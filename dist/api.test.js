@@ -148,6 +148,31 @@ const pg_1 = __importDefault(require("pg"));
         finally {
             globalThis.fetch = realFetch;
         }
+        // Media is served through the API; links to non-Meta hosts are refused.
+        const mediaHook = JSON.stringify({ object: 'instagram', entry: [{ id: '777', time: Date.now(), messaging: [{ sender: { id: '555' }, recipient: { id: '777' }, timestamp: Date.now(), message: { mid: 'm-test-media', attachments: [{ type: 'video', payload: { url: 'https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=1' } }, { type: 'image', payload: { url: 'https://evil.example.com/x.jpg' } }] } }] }] });
+        strict_1.default.equal((await fetch(base + '/instagram/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', 'test-secret').update(mediaHook).digest('hex') }, body: mediaHook })).status, 200);
+        const convId = (await req('/instagram/conversations')).data[0].id;
+        const mediaMessage = (await req('/instagram/conversations/' + convId + '/messages')).data.find((m) => m.attachments?.length === 2);
+        strict_1.default.ok(mediaMessage);
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input);
+            if (!url.startsWith('https://lookaside.fbsbx.com/'))
+                return realFetch(input, init);
+            const res = new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' } });
+            Object.defineProperty(res, 'url', { value: url });
+            return res;
+        });
+        try {
+            const media = await fetch(base + '/instagram/messages/' + mediaMessage.id + '/attachments/0', { headers: { Authorization: 'Bearer ' + token } });
+            strict_1.default.equal(media.status, 200);
+            strict_1.default.equal(media.headers.get('content-type'), 'video/mp4');
+            strict_1.default.deepEqual([...new Uint8Array(await media.arrayBuffer())], [1, 2, 3, 4]);
+            strict_1.default.equal((await fetch(base + '/instagram/messages/' + mediaMessage.id + '/attachments/1', { headers: { Authorization: 'Bearer ' + token } })).status, 404);
+            strict_1.default.equal((await fetch(base + '/instagram/messages/' + mediaMessage.id + '/attachments/0')).status, 401);
+        }
+        finally {
+            globalThis.fetch = realFetch;
+        }
         process.env.INSTAGRAM_LOGIN_MODE = 'unified';
         const switched = (await req('/instagram/status')).data;
         strict_1.default.equal(switched.setupReady, false);
