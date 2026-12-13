@@ -69,8 +69,22 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         const trace = await (await fetch(base + '/instagram/webhook-trace?token=verify')).json();
         assert.deepEqual(trace.deliveries.map((d: any) => d.signature), ['ok_extra_secret', 'mismatch', 'ok']);
         assert.deepEqual(trace.deliveries[2].results, ['saved_inbound']);
-        const convs = (await req('/instagram/conversations')).data;
-        assert.ok(JSON.stringify(convs).includes('Salom'));
+        // The inbox looks up the customer's username once and keeps it.
+        const profileCalls: string[] = [];
+        globalThis.fetch = (async (input: any, init?: any) => {
+            const url = String(input);
+            if (!url.startsWith('https://graph.instagram.com/')) return realFetch(input, init);
+            profileCalls.push(url);
+            return new Response(JSON.stringify({ username: 'khaydarov_sh', id: '555' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }) as typeof fetch;
+        try {
+            const convs = (await req('/instagram/conversations')).data;
+            assert.ok(JSON.stringify(convs).includes('Salom'));
+            assert.equal(convs[0].username, 'khaydarov_sh');
+            assert.ok(profileCalls[0].includes('/555?fields=username'));
+            assert.equal((await req('/instagram/conversations')).data[0].username, 'khaydarov_sh');
+            assert.equal(profileCalls.length, 1);
+        } finally { globalThis.fetch = realFetch; }
         process.env.INSTAGRAM_LOGIN_MODE = 'unified';
         const switched = (await req('/instagram/status')).data;
         assert.equal(switched.setupReady, false); assert.equal(switched.needsReconnect, true); assert.equal(switched.connected, false);

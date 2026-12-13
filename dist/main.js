@@ -156,6 +156,48 @@ async function instagramAccount() {
     const result = await database_1.pool.query('SELECT id, ig_user_id, username, access_token_encrypted, token_expires_at, login_type, webhook_subscribed, connected_at FROM instagram_accounts WHERE id = $1', [INSTAGRAM_SINGLETON_ID]);
     return result.rows[0] || null;
 }
+// Webhooks carry only the customer's Instagram-scoped id. Look up the username once and keep it,
+// so the inbox shows @name instead of a number. Failures are retried at most every 30 minutes.
+const instagramUsernameRetryAt = new Map();
+async function fillInstagramUsernames(rows) {
+    const now = Date.now();
+    const missing = [...new Set(rows.filter(row => !row.username && row.senderId).map(row => String(row.senderId)))]
+        .filter(id => (instagramUsernameRetryAt.get(id) || 0) <= now)
+        .slice(0, 10);
+    if (!missing.length)
+        return {};
+    const account = await instagramAccount();
+    if (!account || instagramNeedsReconnect(account))
+        return {};
+    let config;
+    let token;
+    try {
+        config = instagramConfig();
+        token = await instagramAccessToken(account);
+    }
+    catch {
+        return {};
+    }
+    const found = {};
+    await Promise.all(missing.map(async (senderId) => {
+        try {
+            const url = new URL(config.graphBase + '/' + encodeURIComponent(senderId));
+            url.searchParams.set('fields', 'username');
+            const profile = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+            const username = typeof profile?.username === 'string' ? profile.username.trim().slice(0, 100) : '';
+            if (!/^[A-Za-z0-9._]{1,100}$/.test(username))
+                throw new Error('no username in profile');
+            await database_1.pool.query('UPDATE instagram_conversations SET sender_username = $1 WHERE ig_user_id = $2 AND sender_id = $3', [username, account.ig_user_id, senderId]);
+            found[senderId] = username;
+            instagramUsernameRetryAt.delete(senderId);
+        }
+        catch (error) {
+            instagramUsernameRetryAt.set(senderId, now + 30 * 60 * 1000);
+            console.error('[instagram] username lookup failed:', String(error?.message || error).slice(0, 200));
+        }
+    }));
+    return found;
+}
 function instagramNeedsReconnect(account) {
     if (!account)
         return false;
@@ -594,6 +636,10 @@ let ApiController = class ApiController {
         const { rows } = await database_1.pool.query('SELECT id, sender_id AS "senderId", sender_username AS username, last_message_text AS "lastMessage", ' +
             'last_message_at AS "lastMessageAt", last_inbound_at AS "lastInboundAt", unread_count AS "unreadCount" ' +
             'FROM instagram_conversations ORDER BY last_message_at DESC LIMIT 200');
+        const found = await fillInstagramUsernames(rows);
+        for (const row of rows)
+            if (!row.username && found[row.senderId])
+                row.username = found[row.senderId];
         return rows;
     }
     async instagramMessages(rawId) {
