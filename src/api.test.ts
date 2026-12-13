@@ -7,6 +7,7 @@ import pg from 'pg';
 test('Authenticated lead lifecycle, validation, conflict and history', async () => {
     process.env.NODE_ENV = 'test';
     process.env.JWT_SECRET = 'test-only-secret-value-with-more-than-32-characters';
+    process.env.INSTAGRAM_TRACE_FILE = require('node:path').join(require('node:os').tmpdir(), 'ig-trace-' + process.pid + '.log');
     process.env.DATABASE_URL = 'postgresql://test:test@localhost/test'; process.env.PORT = '0';
     const db = newDb(); db.public.registerFunction({name:'pg_advisory_xact_lock',args:[DataType.integer],returns:DataType.integer,implementation:()=>1}); db.public.registerFunction({name:'nullif',args:[DataType.text,DataType.text],returns:DataType.text,implementation:(a:string,b:string)=>a===b?null:a}); db.public.registerFunction({name:'greatest',args:[DataType.timestamptz,DataType.timestamptz],returns:DataType.timestamptz,implementation:(a:any,b:any)=>a==null?b:b==null?a:(new Date(a)>=new Date(b)?a:b)}); db.public.none(readFileSync('sql/001-init.sql', 'utf8'));
     const adapter = db.adapters.createPg(); (pg as any).Pool = adapter.Pool;

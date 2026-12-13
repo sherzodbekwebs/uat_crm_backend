@@ -45,6 +45,7 @@ const pg_1 = __importDefault(require("pg"));
 (0, node_test_1.test)('Authenticated lead lifecycle, validation, conflict and history', async () => {
     process.env.NODE_ENV = 'test';
     process.env.JWT_SECRET = 'test-only-secret-value-with-more-than-32-characters';
+    process.env.INSTAGRAM_TRACE_FILE = require('node:path').join(require('node:os').tmpdir(), 'ig-trace-' + process.pid + '.log');
     process.env.DATABASE_URL = 'postgresql://test:test@localhost/test';
     process.env.PORT = '0';
     const db = (0, pg_mem_1.newDb)();

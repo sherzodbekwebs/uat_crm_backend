@@ -424,14 +424,32 @@ async function persistInstagramWebhook(body: any): Promise<string[]> {
   return results;
 }
 
-// Recent webhook deliveries, kept in memory so an admin can see why messages do not arrive.
+// Recent webhook deliveries, so an admin can see why messages do not arrive.
+// Written to a file because Passenger runs several app processes that share no memory.
 // Holds no message text or tokens: only times, outcomes and shortened account ids.
 type InstagramWebhookTrace = { at: string; signature: string; object: string; entryIds: string[]; results: string[] };
-const instagramWebhookTraces: InstagramWebhookTrace[] = [];
-function traceInstagramWebhook(trace: InstagramWebhookTrace) {
-  instagramWebhookTraces.unshift(trace);
-  instagramWebhookTraces.length = Math.min(instagramWebhookTraces.length, 20);
+const INSTAGRAM_TRACE_FILE = process.env.INSTAGRAM_TRACE_FILE || require('node:path').join(__dirname, '..', 'tmp', 'instagram-webhook-trace.log');
+async function traceInstagramWebhook(trace: InstagramWebhookTrace) {
   console.log('[instagram] webhook', JSON.stringify(trace));
+  try {
+    const fs = require('node:fs/promises');
+    await fs.appendFile(INSTAGRAM_TRACE_FILE, JSON.stringify(trace) + '\n');
+    const stat = await fs.stat(INSTAGRAM_TRACE_FILE);
+    if (stat.size > 64 * 1024) {
+      const lines = (await fs.readFile(INSTAGRAM_TRACE_FILE, 'utf8')).trim().split('\n');
+      await fs.writeFile(INSTAGRAM_TRACE_FILE, lines.slice(-50).join('\n') + '\n');
+    }
+  } catch (error: any) {
+    console.error('[instagram] trace write failed:', String(error?.message || error).slice(0, 200));
+  }
+}
+async function readInstagramWebhookTraces(): Promise<InstagramWebhookTrace[]> {
+  try {
+    const text: string = await require('node:fs/promises').readFile(INSTAGRAM_TRACE_FILE, 'utf8');
+    return text.trim().split('\n').filter(Boolean).slice(-20).reverse().map(line => JSON.parse(line));
+  } catch {
+    return [];
+  }
 }
 function maskInstagramId(value: unknown) {
   const text = String(value || '');
@@ -813,13 +831,13 @@ class ApiController {
     };
     if (!secrets.length || !Buffer.isBuffer(rawBody) || !signature.startsWith('sha256=')) {
       trace.signature = !secrets.length ? 'no_secret' : !signature ? 'missing' : 'no_raw_body';
-      traceInstagramWebhook(trace);
+      await traceInstagramWebhook(trace);
       throw new UnauthorizedException('Instagram webhook imzosi noto‘g‘ri');
     }
     const matched = secrets.findIndex(secret => constantTimeTextEqual(signature, 'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex')));
     if (matched < 0) {
       trace.signature = 'mismatch';
-      traceInstagramWebhook(trace);
+      await traceInstagramWebhook(trace);
       throw new UnauthorizedException('Instagram webhook imzosi noto‘g‘ri');
     }
     trace.signature = matched === 0 ? 'ok' : 'ok_extra_secret';
@@ -827,10 +845,10 @@ class ApiController {
       trace.results = await persistInstagramWebhook(req.body);
     } catch (error: any) {
       trace.results = ['error: ' + String(error?.message || error).slice(0, 120)];
-      traceInstagramWebhook(trace);
+      await traceInstagramWebhook(trace);
       throw error;
     }
-    traceInstagramWebhook(trace);
+    await traceInstagramWebhook(trace);
     return { received: true };
   }
 
@@ -846,7 +864,7 @@ class ApiController {
       loginType: account?.login_type || null,
       webhookSubscribed: Boolean(account?.webhook_subscribed),
       extraSecrets: instagramWebhookSecrets().length - 1,
-      deliveries: instagramWebhookTraces,
+      deliveries: await readInstagramWebhookTraces(),
     };
   }
 
