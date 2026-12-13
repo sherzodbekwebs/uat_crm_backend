@@ -8,7 +8,7 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
     process.env.NODE_ENV = 'test';
     process.env.JWT_SECRET = 'test-only-secret-value-with-more-than-32-characters';
     process.env.DATABASE_URL = 'postgresql://test:test@localhost/test'; process.env.PORT = '0';
-    const db = newDb(); db.public.registerFunction({name:'pg_advisory_xact_lock',args:[DataType.integer],returns:DataType.integer,implementation:()=>1}); db.public.none(readFileSync('sql/001-init.sql', 'utf8'));
+    const db = newDb(); db.public.registerFunction({name:'pg_advisory_xact_lock',args:[DataType.integer],returns:DataType.integer,implementation:()=>1}); db.public.registerFunction({name:'nullif',args:[DataType.text,DataType.text],returns:DataType.text,implementation:(a:string,b:string)=>a===b?null:a}); db.public.registerFunction({name:'greatest',args:[DataType.timestamptz,DataType.timestamptz],returns:DataType.timestamptz,implementation:(a:any,b:any)=>a==null?b:b==null?a:(new Date(a)>=new Date(b)?a:b)}); db.public.none(readFileSync('sql/001-init.sql', 'utf8'));
     const adapter = db.adapters.createPg(); (pg as any).Pool = adapter.Pool;
     const { pool } = require('./database');
     await pool.query('INSERT INTO users(username,name,role,password_hash) VALUES($1,$2,$3,$4)', ['admin', 'Admin', 'admin', await hash('test-password', 4)]);
@@ -55,6 +55,21 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         } finally { globalThis.fetch = realFetch; }
         const igStatus = (await req('/instagram/status')).data;
         assert.equal(igStatus.connected, true); assert.equal(igStatus.username, 'uzautotrailer_official'); assert.equal(igStatus.webhookSubscribed, true);
+        // Signed webhook: a customer message is saved; a bad signature is rejected; both show in the trace.
+        const { createHmac } = await import('node:crypto');
+        const hook = JSON.stringify({ object: 'instagram', entry: [{ id: '777', time: Date.now(), messaging: [{ sender: { id: '555' }, recipient: { id: '777' }, timestamp: Date.now(), message: { mid: 'm-test-1', text: 'Salom' } }] }] });
+        const postHook = (secret: string) => fetch(base + '/instagram/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', secret).update(hook).digest('hex') }, body: hook });
+        assert.equal((await postHook('test-secret')).status, 200);
+        assert.equal((await postHook('wrong-secret')).status, 401);
+        process.env.INSTAGRAM_WEBHOOK_SECRETS = 'meta-app-secret';
+        assert.equal((await postHook('meta-app-secret')).status, 200);
+        delete process.env.INSTAGRAM_WEBHOOK_SECRETS;
+        assert.equal((await fetch(base + '/instagram/webhook-trace?token=nope')).status, 403);
+        const trace = await (await fetch(base + '/instagram/webhook-trace?token=verify')).json();
+        assert.deepEqual(trace.deliveries.map((d: any) => d.signature), ['ok_extra_secret', 'mismatch', 'ok']);
+        assert.deepEqual(trace.deliveries[2].results, ['saved_inbound']);
+        const convs = (await req('/instagram/conversations')).data;
+        assert.ok(JSON.stringify(convs).includes('Salom'));
         process.env.INSTAGRAM_LOGIN_MODE = 'unified';
         const switched = (await req('/instagram/status')).data;
         assert.equal(switched.setupReady, false); assert.equal(switched.needsReconnect, true); assert.equal(switched.connected, false);

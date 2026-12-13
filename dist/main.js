@@ -298,17 +298,21 @@ async function unifiedLoginExchange(config, code) {
 async function persistInstagramWebhookEvent(entry, event) {
     const accountId = String(entry?.id || '');
     const message = event?.message;
-    if (!accountId || !message || message.is_deleted || message.is_unsent)
-        return;
+    if (!accountId)
+        return 'no_entry_id';
+    if (!message)
+        return 'not_a_message';
+    if (message.is_deleted || message.is_unsent)
+        return 'deleted';
     const account = await database_1.pool.query('SELECT ig_user_id FROM instagram_accounts WHERE id = $1 AND ig_user_id = $2', [INSTAGRAM_SINGLETON_ID, accountId]);
     if (!account.rowCount)
-        return;
+        return 'account_mismatch';
     const senderId = String(event?.sender?.id || '');
     const recipientId = String(event?.recipient?.id || '');
     const echo = Boolean(message.is_echo) || senderId === accountId;
     const customerId = echo ? recipientId : senderId;
     if (!customerId || customerId === accountId)
-        return;
+        return 'no_customer';
     const direction = echo ? 'outbound' : 'inbound';
     const timestamp = Number(event.timestamp) || Date.now();
     const sentAt = new Date(timestamp);
@@ -337,6 +341,7 @@ async function persistInstagramWebhookEvent(entry, event) {
             await client.query('UPDATE instagram_conversations SET unread_count = unread_count + 1 WHERE id = $1', [conversation.rows[0].id]);
         }
         await client.query('COMMIT');
+        return inserted.rowCount ? 'saved_' + direction : 'duplicate';
     }
     catch (error) {
         try {
@@ -350,12 +355,32 @@ async function persistInstagramWebhookEvent(entry, event) {
     }
 }
 async function persistInstagramWebhook(body) {
+    const results = [];
     const entries = Array.isArray(body?.entry) ? body.entry : [];
     for (const entry of entries) {
         const events = Array.isArray(entry?.messaging) ? entry.messaging : [];
+        if (!events.length)
+            results.push(Array.isArray(entry?.changes) ? 'changes_only' : 'no_messaging');
         for (const event of events)
-            await persistInstagramWebhookEvent(entry, event);
+            results.push(await persistInstagramWebhookEvent(entry, event));
     }
+    return results;
+}
+const instagramWebhookTraces = [];
+function traceInstagramWebhook(trace) {
+    instagramWebhookTraces.unshift(trace);
+    instagramWebhookTraces.length = Math.min(instagramWebhookTraces.length, 20);
+    console.log('[instagram] webhook', JSON.stringify(trace));
+}
+function maskInstagramId(value) {
+    const text = String(value || '');
+    return text.length > 6 ? text.slice(0, 3) + '…' + text.slice(-3) : text;
+}
+// Meta signs Instagram Login webhooks with the Instagram app secret; some apps sign with the Meta app secret.
+function instagramWebhookSecrets() {
+    return [process.env.INSTAGRAM_APP_SECRET, ...(process.env.INSTAGRAM_WEBHOOK_SECRETS || '').split(',')]
+        .map(value => (value || '').trim())
+        .filter(Boolean);
 }
 // ========================================
 // 4. JWT AUTH GUARD
@@ -621,17 +646,53 @@ let ApiController = class ApiController {
         return res.status(200).type('text/plain').send(challenge || '');
     }
     async instagramWebhook(req) {
-        const appSecret = process.env.INSTAGRAM_APP_SECRET || '';
+        const secrets = instagramWebhookSecrets();
         const rawBody = req.rawBody;
         const signature = String(req.headers?.['x-hub-signature-256'] || '');
-        if (!appSecret || !Buffer.isBuffer(rawBody) || !signature.startsWith('sha256=')) {
+        const trace = {
+            at: new Date().toISOString(),
+            signature: 'ok',
+            object: String(req.body?.object || '').slice(0, 40),
+            entryIds: (Array.isArray(req.body?.entry) ? req.body.entry : []).slice(0, 5).map((entry) => maskInstagramId(entry?.id)),
+            results: [],
+        };
+        if (!secrets.length || !Buffer.isBuffer(rawBody) || !signature.startsWith('sha256=')) {
+            trace.signature = !secrets.length ? 'no_secret' : !signature ? 'missing' : 'no_raw_body';
+            traceInstagramWebhook(trace);
             throw new common_1.UnauthorizedException('Instagram webhook imzosi noto‘g‘ri');
         }
-        const expected = 'sha256=' + (0, node_crypto_1.createHmac)('sha256', appSecret).update(rawBody).digest('hex');
-        if (!constantTimeTextEqual(signature, expected))
+        const matched = secrets.findIndex(secret => constantTimeTextEqual(signature, 'sha256=' + (0, node_crypto_1.createHmac)('sha256', secret).update(rawBody).digest('hex')));
+        if (matched < 0) {
+            trace.signature = 'mismatch';
+            traceInstagramWebhook(trace);
             throw new common_1.UnauthorizedException('Instagram webhook imzosi noto‘g‘ri');
-        await persistInstagramWebhook(req.body);
+        }
+        trace.signature = matched === 0 ? 'ok' : 'ok_extra_secret';
+        try {
+            trace.results = await persistInstagramWebhook(req.body);
+        }
+        catch (error) {
+            trace.results = ['error: ' + String(error?.message || error).slice(0, 120)];
+            traceInstagramWebhook(trace);
+            throw error;
+        }
+        traceInstagramWebhook(trace);
         return { received: true };
+    }
+    // Admin diagnostics: recent webhook deliveries and the connected account id, without message content.
+    async instagramWebhookTrace(token) {
+        const expected = process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN || '';
+        if (!expected || !constantTimeTextEqual(token || '', expected))
+            throw new common_1.ForbiddenException('Forbidden');
+        const account = await instagramAccount();
+        return {
+            now: new Date().toISOString(),
+            connectedAccountId: maskInstagramId(account?.ig_user_id),
+            loginType: account?.login_type || null,
+            webhookSubscribed: Boolean(account?.webhook_subscribed),
+            extraSecrets: instagramWebhookSecrets().length - 1,
+            deliveries: instagramWebhookTraces,
+        };
     }
     // ----------------------------------------
     // LOGIN
@@ -996,6 +1057,13 @@ __decorate([
     __metadata("design:paramtypes", [Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "instagramWebhook", null);
+__decorate([
+    (0, common_1.Get)('instagram/webhook-trace'),
+    __param(0, (0, common_1.Query)('token')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramWebhookTrace", null);
 __decorate([
     (0, common_1.Post)('auth/login'),
     __param(0, (0, common_1.Body)()),

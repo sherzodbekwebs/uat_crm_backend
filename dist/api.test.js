@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -16,6 +49,8 @@ const pg_1 = __importDefault(require("pg"));
     process.env.PORT = '0';
     const db = (0, pg_mem_1.newDb)();
     db.public.registerFunction({ name: 'pg_advisory_xact_lock', args: [pg_mem_1.DataType.integer], returns: pg_mem_1.DataType.integer, implementation: () => 1 });
+    db.public.registerFunction({ name: 'nullif', args: [pg_mem_1.DataType.text, pg_mem_1.DataType.text], returns: pg_mem_1.DataType.text, implementation: (a, b) => a === b ? null : a });
+    db.public.registerFunction({ name: 'greatest', args: [pg_mem_1.DataType.timestamptz, pg_mem_1.DataType.timestamptz], returns: pg_mem_1.DataType.timestamptz, implementation: (a, b) => a == null ? b : b == null ? a : (new Date(a) >= new Date(b) ? a : b) });
     db.public.none((0, node_fs_1.readFileSync)('sql/001-init.sql', 'utf8'));
     const adapter = db.adapters.createPg();
     pg_1.default.Pool = adapter.Pool;
@@ -79,6 +114,21 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal(igStatus.connected, true);
         strict_1.default.equal(igStatus.username, 'uzautotrailer_official');
         strict_1.default.equal(igStatus.webhookSubscribed, true);
+        // Signed webhook: a customer message is saved; a bad signature is rejected; both show in the trace.
+        const { createHmac } = await Promise.resolve().then(() => __importStar(require('node:crypto')));
+        const hook = JSON.stringify({ object: 'instagram', entry: [{ id: '777', time: Date.now(), messaging: [{ sender: { id: '555' }, recipient: { id: '777' }, timestamp: Date.now(), message: { mid: 'm-test-1', text: 'Salom' } }] }] });
+        const postHook = (secret) => fetch(base + '/instagram/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', secret).update(hook).digest('hex') }, body: hook });
+        strict_1.default.equal((await postHook('test-secret')).status, 200);
+        strict_1.default.equal((await postHook('wrong-secret')).status, 401);
+        process.env.INSTAGRAM_WEBHOOK_SECRETS = 'meta-app-secret';
+        strict_1.default.equal((await postHook('meta-app-secret')).status, 200);
+        delete process.env.INSTAGRAM_WEBHOOK_SECRETS;
+        strict_1.default.equal((await fetch(base + '/instagram/webhook-trace?token=nope')).status, 403);
+        const trace = await (await fetch(base + '/instagram/webhook-trace?token=verify')).json();
+        strict_1.default.deepEqual(trace.deliveries.map((d) => d.signature), ['ok_extra_secret', 'mismatch', 'ok']);
+        strict_1.default.deepEqual(trace.deliveries[2].results, ['saved_inbound']);
+        const convs = (await req('/instagram/conversations')).data;
+        strict_1.default.ok(JSON.stringify(convs).includes('Salom'));
         process.env.INSTAGRAM_LOGIN_MODE = 'unified';
         const switched = (await req('/instagram/status')).data;
         strict_1.default.equal(switched.setupReady, false);
