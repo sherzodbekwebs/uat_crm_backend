@@ -149,11 +149,12 @@ const pg_1 = __importDefault(require("pg"));
             globalThis.fetch = realFetch;
         }
         // Media is served through the API; links to non-Meta hosts are refused.
-        const mediaHook = JSON.stringify({ object: 'instagram', entry: [{ id: '777', time: Date.now(), messaging: [{ sender: { id: '555' }, recipient: { id: '777' }, timestamp: Date.now(), message: { mid: 'm-test-media', attachments: [{ type: 'video', payload: { url: 'https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=1' } }, { type: 'image', payload: { url: 'https://evil.example.com/x.jpg' } }] } }] }] });
+        const mediaHook = JSON.stringify({ object: 'instagram', entry: [{ id: '777', time: Date.now(), messaging: [{ sender: { id: '555' }, recipient: { id: '777' }, timestamp: Date.now(), message: { mid: 'm-test-media', attachments: [{ type: 'video', payload: { url: 'https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=1', title: 'Yangi treyler' } }, { type: 'image', payload: { url: 'https://evil.example.com/x.jpg' } }] } }] }] });
         strict_1.default.equal((await fetch(base + '/instagram/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', 'test-secret').update(mediaHook).digest('hex') }, body: mediaHook })).status, 200);
         const convId = (await req('/instagram/conversations')).data[0].id;
         const mediaMessage = (await req('/instagram/conversations/' + convId + '/messages')).data.find((m) => m.attachments?.length === 2);
         strict_1.default.ok(mediaMessage);
+        strict_1.default.equal(mediaMessage.attachments[0].title, 'Yangi treyler');
         globalThis.fetch = (async (input, init) => {
             const url = String(input);
             if (!url.startsWith('https://lookaside.fbsbx.com/'))

@@ -374,6 +374,8 @@ async function persistInstagramWebhookEvent(entry, event) {
     const attachments = (Array.isArray(message.attachments) ? message.attachments : []).slice(0, 10).map((item) => ({
         type: typeof item?.type === 'string' ? item.type.slice(0, 40) : 'file',
         url: typeof item?.payload?.url === 'string' && item.payload.url.startsWith('https://') ? item.payload.url.slice(0, 2000) : null,
+        // Shared reels and posts carry their caption here; it is shown on the card.
+        title: typeof item?.payload?.title === 'string' ? item.payload.title.slice(0, 300) : undefined,
     }));
     const fallback = attachments.length ? '[' + attachments.map((item) => item.type).join(', ') + ']' : '';
     const lastText = text || fallback;
