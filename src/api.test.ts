@@ -220,6 +220,14 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
             assert.equal(audio.status, 200); assert.equal(audio.headers.get('content-type'), 'audio/mpeg');
             assert.match(asked, /^https:\/\/pbx\.example\.uz\/recordings\/c2\.mp3\?md5=[A-Za-z0-9_-]{22}&expires=\d+$/);
         } finally { globalThis.fetch = realFetch; }
+        // the whole log with filters; the first missed call was answered later, so no call back is needed
+        const all = (await req('/calls')).data; assert.equal(all.length, 2); assert.equal(all[0].leadName, missedLead.fullName);
+        const missedOnly = (await req('/calls?missed=1')).data; assert.equal(missedOnly.length, 1); assert.equal(missedOnly[0].needsCallback, false);
+        assert.equal((await req('/calls?direction=outbound')).data.length, 0);
+        assert.equal((await req('/calls?phone=93 555')).data.length, 2);
+        await pbx({ event: 'start', callId: 'c3', direction: 'inbound', phone: '998901112299' });
+        await pbx({ event: 'end', callId: 'c3', direction: 'inbound', phone: '998901112299', status: 'missed' });
+        assert.equal((await req('/calls/missed-count')).data.count, 1);
         for (const key of ['PBX_EVENT_SECRET', 'PBX_SIP_SECRET', 'PBX_WS_URL', 'PBX_SIP_DOMAIN', 'PBX_RECORDINGS_URL']) delete process.env[key];
     } finally { await app.close(); await pool.end(); }
 });

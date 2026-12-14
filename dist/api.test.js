@@ -325,6 +325,18 @@ const pg_1 = __importDefault(require("pg"));
         finally {
             globalThis.fetch = realFetch;
         }
+        // the whole log with filters; the first missed call was answered later, so no call back is needed
+        const all = (await req('/calls')).data;
+        strict_1.default.equal(all.length, 2);
+        strict_1.default.equal(all[0].leadName, missedLead.fullName);
+        const missedOnly = (await req('/calls?missed=1')).data;
+        strict_1.default.equal(missedOnly.length, 1);
+        strict_1.default.equal(missedOnly[0].needsCallback, false);
+        strict_1.default.equal((await req('/calls?direction=outbound')).data.length, 0);
+        strict_1.default.equal((await req('/calls?phone=93 555')).data.length, 2);
+        await pbx({ event: 'start', callId: 'c3', direction: 'inbound', phone: '998901112299' });
+        await pbx({ event: 'end', callId: 'c3', direction: 'inbound', phone: '998901112299', status: 'missed' });
+        strict_1.default.equal((await req('/calls/missed-count')).data.count, 1);
         for (const key of ['PBX_EVENT_SECRET', 'PBX_SIP_SECRET', 'PBX_WS_URL', 'PBX_SIP_DOMAIN', 'PBX_RECORDINGS_URL'])
             delete process.env[key];
     }

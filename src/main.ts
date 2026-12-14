@@ -718,6 +718,28 @@ async function recordMissedCall(client: any, call: { id: number; customer_phone:
   return id;
 }
 
+const MISSED_SQL_STATUSES = ['missed', 'busy', 'failed', 'no_answer', 'after_hours'];
+// Latest answered call time per customer (last 9 digits) for the numbers in these rows.
+async function callbackIndex(rows: any[]) {
+  const keys = new Set(rows.filter(r => r.direction === 'inbound' && MISSED_SQL_STATUSES.includes(r.status)).map(r => phoneKey(r.phone)).filter(k => k.length === 9));
+  const latest = new Map<string, number>();
+  if (!keys.size) return latest;
+  const { rows: answered } = await pool.query(
+    "SELECT customer_phone AS phone, started_at FROM calls WHERE status IN ('answered','forwarded') AND started_at > NOW() - interval '60 days'",
+  );
+  for (const r of answered) {
+    const key = phoneKey(r.phone);
+    if (!keys.has(key)) continue;
+    const at = new Date(r.started_at).getTime();
+    if (at > (latest.get(key) || 0)) latest.set(key, at);
+  }
+  return latest;
+}
+function needsCallback(row: any, answeredAfter: Map<string, number>) {
+  if (row.direction !== 'inbound' || !MISSED_SQL_STATUSES.includes(row.status)) return false;
+  return (answeredAfter.get(phoneKey(row.phone)) || 0) <= new Date(row.startedAt).getTime();
+}
+
 @Controller('api')
 class ApiController {
   constructor(
@@ -1179,23 +1201,54 @@ class ApiController {
     return { enabled: true, wsUrl: config.wsUrl, domain: config.sipDomain, extension: ext, password: sipPassword(config.sipSecret, ext) };
   }
 
+  // Call log. Filters: leadId, phone (any digits), direction, missed=1, from/to (YYYY-MM-DD), limit.
+  // A missed inbound call is "needsCallback" until a later answered call with that number exists.
   @Get('calls')
   @UseGuards(AuthGuard)
-  async callList(@Query('leadId') leadId?: string, @Query('phone') phone?: string, @Query('limit') rawLimit?: string) {
-    const limit = Math.min(Math.max(Number(rawLimit) || 50, 1), 500);
+  async callList(@Query() q: Record<string, string>) {
+    const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 500);
     const where: string[] = [];
     const params: any[] = [];
-    if (leadId) { params.push(parse(idSchema, leadId)); where.push(`(c.lead_id = $${params.length}`); }
-    if (phone && phoneKey(phone).length === 9) { params.push('%' + phoneKey(phone)); where.push(`${leadId ? 'OR' : '('} c.customer_phone LIKE $${params.length}`); }
-    const filter = where.length ? 'WHERE ' + where.join(' ') + ')' : '';
-    params.push(limit);
+    const placeholder = (value: any) => { params.push(value); return '$' + params.length; };
+    const leadClause: string[] = [];
+    if (q.leadId) leadClause.push('c.lead_id = ' + placeholder(parse(idSchema, q.leadId)));
+    const digits = String(q.phone || '').replace(/\D/g, '');
+    if (digits.length >= 3) leadClause.push('c.customer_phone LIKE ' + placeholder('%' + digits.slice(-9) + '%'));
+    if (leadClause.length) where.push('(' + leadClause.join(' OR ') + ')');
+    if (q.direction === 'inbound' || q.direction === 'outbound') where.push('c.direction = ' + placeholder(q.direction));
+    if (q.missed === '1') where.push("c.direction = 'inbound' AND c.status IN ('missed','busy','failed','no_answer','after_hours')");
+    if (/^\d{4}-\d{2}-\d{2}$/.test(q.from || '')) where.push('c.started_at >= ' + placeholder(q.from) + '::date');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(q.to || '')) where.push('c.started_at < (' + placeholder(q.to) + '::date + 1)');
+    const limitRef = placeholder(limit);
     const { rows } = await pool.query(
-      `SELECT c.id, c.direction, c.customer_phone AS phone, c.extension, c.status, c.started_at AS "startedAt", c.answered_at AS "answeredAt", ` +
-      `c.ended_at AS "endedAt", c.duration_sec AS duration, (c.recording IS NOT NULL) AS "hasRecording", c.lead_id AS "leadId", u.name AS operator ` +
-      `FROM calls c LEFT JOIN users u ON u.id = c.user_id ${filter} ORDER BY c.started_at DESC LIMIT $${params.length}`,
+      'SELECT c.id, c.direction, c.customer_phone AS phone, c.extension, c.status, c.started_at AS "startedAt", c.answered_at AS "answeredAt", ' +
+      'c.ended_at AS "endedAt", c.duration_sec AS duration, (c.recording IS NOT NULL) AS "hasRecording", c.lead_id AS "leadId", u.name AS operator, ' +
+      "l.data->>'fullName' AS \"leadName\" " +
+      'FROM calls c LEFT JOIN users u ON u.id = c.user_id LEFT JOIN leads l ON l.id = c.lead_id ' +
+      (where.length ? 'WHERE ' + where.join(' AND ') + ' ' : '') + 'ORDER BY c.started_at DESC LIMIT ' + limitRef,
       params,
     );
-    return rows;
+    const answeredAfter = await callbackIndex(rows);
+    return rows.map((row: any) => ({ ...row, needsCallback: needsCallback(row, answeredAfter) }));
+  }
+
+  // Missed inbound calls of the last 7 days still waiting for a call back (sidebar badge).
+  @Get('calls/missed-count')
+  @UseGuards(AuthGuard)
+  async missedCount() {
+    const { rows } = await pool.query(
+      "SELECT id, direction, customer_phone AS phone, status, started_at AS \"startedAt\" FROM calls WHERE direction = 'inbound' AND status IN ('missed','busy','failed','no_answer','after_hours') AND started_at > NOW() - interval '7 days' ORDER BY started_at DESC LIMIT 500",
+    );
+    const answeredAfter = await callbackIndex(rows);
+    const seen = new Set<string>();
+    let count = 0;
+    for (const row of rows) {
+      const key = phoneKey(row.phone);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      if (needsCallback(row, answeredAfter)) count++;
+    }
+    return { count };
   }
 
   @Get('calls/:id/recording')
