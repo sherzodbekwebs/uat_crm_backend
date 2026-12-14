@@ -81,3 +81,32 @@ CREATE INDEX IF NOT EXISTS calls_phone_idx ON calls(customer_phone);
 CREATE INDEX IF NOT EXISTS calls_lead_idx ON calls(lead_id);
 -- The PBX extension (e.g. 1001) of each CRM user who takes calls.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS sip_extension TEXT;
+
+-- Instagram post / Reels comments (own account's media)
+CREATE TABLE IF NOT EXISTS instagram_media (
+  media_id TEXT PRIMARY KEY,
+  caption TEXT,
+  media_type TEXT,
+  product_type TEXT,
+  permalink TEXT,
+  thumbnail_url TEXT,
+  posted_at TIMESTAMPTZ,
+  comments_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS instagram_comments (
+  id BIGSERIAL PRIMARY KEY,
+  comment_id TEXT NOT NULL UNIQUE,
+  media_id TEXT NOT NULL,
+  parent_id TEXT,
+  from_id TEXT,
+  username TEXT,
+  text TEXT NOT NULL DEFAULT '',
+  is_own BOOLEAN NOT NULL DEFAULT FALSE,
+  hidden BOOLEAN NOT NULL DEFAULT FALSE,
+  private_replied_at TIMESTAMPTZ,
+  replied_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS instagram_comments_media_idx ON instagram_comments(media_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS instagram_comments_parent_idx ON instagram_comments(parent_id);

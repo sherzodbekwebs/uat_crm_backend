@@ -423,12 +423,107 @@ async function persistInstagramWebhook(body) {
     const entries = Array.isArray(body?.entry) ? body.entry : [];
     for (const entry of entries) {
         const events = Array.isArray(entry?.messaging) ? entry.messaging : [];
-        if (!events.length)
-            results.push(Array.isArray(entry?.changes) ? 'changes_only' : 'no_messaging');
+        const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+        if (!events.length && !changes.length)
+            results.push('no_messaging');
         for (const event of events)
             results.push(await persistInstagramWebhookEvent(entry, event));
+        for (const change of changes) {
+            results.push(change?.field === 'comments' ? await persistInstagramCommentChange(entry, change) : 'change_' + String(change?.field || '').slice(0, 30));
+        }
     }
     return results;
+}
+async function saveInstagramComment(account, c, client = database_1.pool) {
+    if (!c.id || !c.mediaId)
+        return false;
+    const own = Boolean((c.fromId && c.fromId === String(account?.ig_user_id)) || (c.username && account?.username && c.username.toLowerCase() === String(account.username).toLowerCase()));
+    const created = c.createdAt ? new Date(typeof c.createdAt === 'number' && c.createdAt < 1e12 ? c.createdAt * 1000 : c.createdAt) : new Date();
+    const existed = await client.query('SELECT 1 FROM instagram_comments WHERE comment_id = $1', [String(c.id).slice(0, 100)]);
+    await client.query('INSERT INTO instagram_comments (comment_id, media_id, parent_id, from_id, username, text, is_own, hidden, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ' +
+        'ON CONFLICT (comment_id) DO UPDATE SET text = EXCLUDED.text, hidden = EXCLUDED.hidden, ' +
+        'username = COALESCE(NULLIF(EXCLUDED.username, \'\'), instagram_comments.username), from_id = COALESCE(EXCLUDED.from_id, instagram_comments.from_id)', [String(c.id).slice(0, 100), String(c.mediaId).slice(0, 100), c.parentId ? String(c.parentId).slice(0, 100) : null, c.fromId ? String(c.fromId).slice(0, 100) : null,
+        String(c.username || '').slice(0, 100), String(c.text || '').slice(0, 2200), own, Boolean(c.hidden), Number.isNaN(created.getTime()) ? new Date() : created]);
+    return !existed.rowCount;
+}
+async function saveInstagramMedia(m) {
+    if (!m?.id)
+        return;
+    await database_1.pool.query('INSERT INTO instagram_media (media_id, caption, media_type, product_type, permalink, thumbnail_url, posted_at, comments_count, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW()) ' +
+        'ON CONFLICT (media_id) DO UPDATE SET caption = COALESCE(EXCLUDED.caption, instagram_media.caption), media_type = COALESCE(EXCLUDED.media_type, instagram_media.media_type), ' +
+        'product_type = COALESCE(EXCLUDED.product_type, instagram_media.product_type), permalink = COALESCE(EXCLUDED.permalink, instagram_media.permalink), ' +
+        'thumbnail_url = COALESCE(EXCLUDED.thumbnail_url, instagram_media.thumbnail_url), posted_at = COALESCE(EXCLUDED.posted_at, instagram_media.posted_at), ' +
+        'comments_count = EXCLUDED.comments_count, updated_at = NOW()', [String(m.id).slice(0, 100), typeof m.caption === 'string' ? m.caption.slice(0, 2200) : null, m.media_type || null, m.media_product_type || null,
+        typeof m.permalink === 'string' && m.permalink.startsWith('https://') ? m.permalink.slice(0, 500) : null,
+        [m.thumbnail_url, m.media_url].find((u) => typeof u === 'string' && u.startsWith('https://'))?.slice(0, 2000) || null,
+        m.timestamp ? new Date(m.timestamp) : null, Number(m.comments_count) || 0]);
+}
+// Webhook "comments" change: someone commented on our post or Reel.
+async function persistInstagramCommentChange(entry, change) {
+    const v = change?.value || {};
+    const account = await instagramAccount();
+    if (!account || String(entry?.id || '') !== String(account.ig_user_id))
+        return 'comment_other_account';
+    const mediaId = String(v?.media?.id || '');
+    if (!v?.id || !mediaId)
+        return 'comment_invalid';
+    await database_1.pool.query('INSERT INTO instagram_media (media_id, product_type) VALUES ($1, $2) ON CONFLICT (media_id) DO NOTHING', [mediaId.slice(0, 100), v?.media?.media_product_type || null]);
+    const inserted = await saveInstagramComment(account, { id: v.id, mediaId, parentId: v.parent_id || null, fromId: v?.from?.id, username: v?.from?.username, text: v.text, createdAt: entry?.time });
+    return inserted ? 'comment_saved' : 'comment_duplicate';
+}
+// Pull recent media and their comments (catch-up for anything the webhook missed).
+let instagramCommentsSyncedAt = 0;
+async function syncInstagramComments(force = false) {
+    if (!force && Date.now() - instagramCommentsSyncedAt < 60_000)
+        return { skipped: true };
+    const account = await instagramAccount();
+    if (!account || instagramNeedsReconnect(account))
+        throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
+    const config = instagramConfig();
+    const token = await instagramAccessToken(account);
+    const auth = { headers: { Authorization: 'Bearer ' + token } };
+    instagramCommentsSyncedAt = Date.now();
+    let media;
+    try {
+        const url = new URL(config.graphBase + '/' + encodeURIComponent(account.ig_user_id) + '/media');
+        url.searchParams.set('fields', 'id,caption,media_type,media_product_type,thumbnail_url,media_url,permalink,timestamp,comments_count');
+        url.searchParams.set('limit', '25');
+        media = await instagramFetch(url.toString(), auth);
+    }
+    catch (error) {
+        instagramCommentsSyncedAt = 0;
+        throw new common_1.ServiceUnavailableException(instagramCommentsError(error));
+    }
+    let saved = 0;
+    for (const m of (Array.isArray(media?.data) ? media.data : [])) {
+        await saveInstagramMedia(m);
+        if (!Number(m.comments_count))
+            continue;
+        try {
+            const url = new URL(config.graphBase + '/' + encodeURIComponent(m.id) + '/comments');
+            url.searchParams.set('fields', 'id,text,timestamp,username,from,hidden,replies{id,text,timestamp,username,from,hidden}');
+            url.searchParams.set('limit', '50');
+            const comments = await instagramFetch(url.toString(), auth);
+            for (const c of (Array.isArray(comments?.data) ? comments.data : [])) {
+                if (await saveInstagramComment(account, { id: c.id, mediaId: m.id, fromId: c?.from?.id, username: c.username || c?.from?.username, text: c.text, createdAt: c.timestamp, hidden: c.hidden }))
+                    saved++;
+                for (const r of (Array.isArray(c?.replies?.data) ? c.replies.data : [])) {
+                    if (await saveInstagramComment(account, { id: r.id, mediaId: m.id, parentId: c.id, fromId: r?.from?.id, username: r.username || r?.from?.username, text: r.text, createdAt: r.timestamp, hidden: r.hidden }))
+                        saved++;
+                }
+            }
+        }
+        catch (error) {
+            console.error('[instagram] comments sync failed for media:', String(error?.message || error).slice(0, 200));
+        }
+    }
+    return { saved };
+}
+function instagramCommentsError(error) {
+    const text = String(error?.message || error);
+    return /permission|scope|not authorized|OAuthException|\(#10\)|\(#200\)/i.test(text)
+        ? 'Izohlar uchun Instagram ruxsati yo‘q. Administrator Instagram akkauntini qayta ulashi kerak.'
+        : 'Instagram izohlarini olib bo‘lmadi: ' + text.slice(0, 160);
 }
 const INSTAGRAM_TRACE_FILE = process.env.INSTAGRAM_TRACE_FILE || require('node:path').join(__dirname, '..', 'tmp', 'instagram-webhook-trace.log');
 async function traceInstagramWebhook(trace) {
@@ -692,7 +787,7 @@ let ApiController = class ApiController {
             url.searchParams.set('client_id', config.appId);
             url.searchParams.set('redirect_uri', config.redirectUri);
             url.searchParams.set('response_type', 'code');
-            url.searchParams.set('scope', 'instagram_business_basic,instagram_business_manage_messages');
+            url.searchParams.set('scope', 'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments');
             url.searchParams.set('state', state);
             return { url: url.toString() };
         }
@@ -729,7 +824,7 @@ let ApiController = class ApiController {
             let webhookSubscribed = false;
             try {
                 const subscribeUrl = new URL(config.graphBase + '/' + encodeURIComponent(igUserId) + '/subscribed_apps');
-                subscribeUrl.searchParams.set('subscribed_fields', 'messages');
+                subscribeUrl.searchParams.set('subscribed_fields', 'messages,comments');
                 const subscription = await instagramFetch(subscribeUrl.toString(), {
                     method: 'POST',
                     headers: { Authorization: 'Bearer ' + accessToken },
@@ -916,6 +1011,166 @@ let ApiController = class ApiController {
             client.release();
         }
         return { ok: true, messageId: externalId, sentAt };
+    }
+    // ---------- Comments on our posts and Reels ----------
+    // Posts with their comment threads; "answered" = we replied publicly or in Direct.
+    async instagramComments(sync) {
+        let syncError = '';
+        if (sync === '1') {
+            try {
+                await syncInstagramComments();
+            }
+            catch (error) {
+                syncError = String(error?.message || error);
+            }
+        }
+        const { rows } = await database_1.pool.query('SELECT comment_id, media_id, parent_id, username, text, is_own, hidden, private_replied_at, created_at FROM instagram_comments ORDER BY created_at DESC LIMIT 2000');
+        const media = await database_1.pool.query('SELECT media_id, caption, media_type, product_type, permalink, thumbnail_url, posted_at, comments_count FROM instagram_media');
+        const mediaById = new Map(media.rows.map((m) => [m.media_id, m]));
+        const repliesOf = new Map();
+        for (const r of rows)
+            if (r.parent_id)
+                (repliesOf.get(r.parent_id) || repliesOf.set(r.parent_id, []).get(r.parent_id)).push(r);
+        const groups = new Map();
+        let unanswered = 0;
+        for (const c of rows) {
+            if (c.parent_id || c.is_own)
+                continue;
+            const replies = (repliesOf.get(c.comment_id) || []).sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+            const answered = Boolean(c.private_replied_at) || replies.some(r => r.is_own);
+            if (!answered && !c.hidden)
+                unanswered++;
+            const m = mediaById.get(c.media_id) || {};
+            const group = groups.get(c.media_id) || groups.set(c.media_id, {
+                mediaId: c.media_id, caption: m.caption || '', mediaType: m.media_type || '', productType: m.product_type || '', permalink: m.permalink || '',
+                postedAt: m.posted_at || null, hasThumbnail: Boolean(m.thumbnail_url), unanswered: 0, lastCommentAt: c.created_at, comments: [],
+            }).get(c.media_id);
+            if (!answered && !c.hidden)
+                group.unanswered++;
+            group.comments.push({
+                id: c.comment_id, username: c.username || '', text: c.text, createdAt: c.created_at, hidden: c.hidden, answered,
+                privateRepliedAt: c.private_replied_at,
+                replies: replies.map(r => ({ id: r.comment_id, username: r.username || '', text: r.text, createdAt: r.created_at, own: r.is_own })),
+            });
+        }
+        const list = [...groups.values()].sort((a, b) => (b.unanswered > 0 ? 1 : 0) - (a.unanswered > 0 ? 1 : 0) || new Date(b.lastCommentAt).getTime() - new Date(a.lastCommentAt).getTime());
+        return { unanswered, media: list, syncError };
+    }
+    async instagramCommentReply(req, rawId, body) {
+        const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const data = parse(zod_1.z.object({ text: zod_1.z.string().trim().min(1).max(1000) }).strict(), body);
+        const { rows } = await database_1.pool.query('SELECT comment_id, media_id, parent_id FROM instagram_comments WHERE comment_id = $1', [id]);
+        if (!rows[0])
+            throw new common_1.NotFoundException('Izoh topilmadi');
+        const target = rows[0].parent_id || rows[0].comment_id; // Instagram replies are one level deep
+        const account = await instagramAccount();
+        if (!account)
+            throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
+        const config = instagramConfig();
+        const token = await instagramAccessToken(account);
+        let sent;
+        try {
+            const url = new URL(config.graphBase + '/' + encodeURIComponent(target) + '/replies');
+            sent = await instagramFetch(url.toString(), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ message: data.text }) });
+        }
+        catch (error) {
+            throw new common_1.ServiceUnavailableException(instagramCommentsError(error));
+        }
+        const replyId = String(sent?.id || 'crm:' + (0, node_crypto_1.randomUUID)());
+        await saveInstagramComment(account, { id: replyId, mediaId: rows[0].media_id, parentId: target, fromId: account.ig_user_id, username: account.username, text: data.text });
+        await database_1.pool.query('UPDATE instagram_comments SET replied_by = $1 WHERE comment_id = $2', [req.user.id, replyId]);
+        return { ok: true, id: replyId };
+    }
+    // Private reply: one Direct message to the commenter (Instagram allows it within 7 days).
+    async instagramCommentPrivateReply(req, rawId, body) {
+        const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const data = parse(zod_1.z.object({ text: zod_1.z.string().trim().min(1).max(1000) }).strict(), body);
+        const { rows } = await database_1.pool.query('SELECT comment_id, created_at, private_replied_at FROM instagram_comments WHERE comment_id = $1 AND is_own = FALSE', [id]);
+        if (!rows[0])
+            throw new common_1.NotFoundException('Izoh topilmadi');
+        if (rows[0].private_replied_at)
+            throw new common_1.ConflictException('Bu izohga Direct orqali allaqachon javob yuborilgan');
+        if (Date.now() - new Date(rows[0].created_at).getTime() > 7 * 24 * 60 * 60 * 1000)
+            throw new common_1.BadRequestException('Izohga 7 kundan keyin Direct orqali javob yuborib bo‘lmaydi');
+        const account = await instagramAccount();
+        if (!account)
+            throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
+        const config = instagramConfig();
+        const token = await instagramAccessToken(account);
+        try {
+            await instagramFetch(config.graphBase + '/' + encodeURIComponent(account.ig_user_id) + '/messages', {
+                method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+                body: JSON.stringify({ recipient: { comment_id: id }, message: { text: data.text } }),
+            });
+        }
+        catch (error) {
+            throw new common_1.ServiceUnavailableException(instagramCommentsError(error));
+        }
+        await database_1.pool.query('UPDATE instagram_comments SET private_replied_at = NOW(), replied_by = $1 WHERE comment_id = $2', [req.user.id, id]);
+        return { ok: true };
+    }
+    async instagramCommentHide(rawId, body) {
+        const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const data = parse(zod_1.z.object({ hidden: zod_1.z.boolean() }).strict(), body);
+        const { rowCount } = await database_1.pool.query('SELECT 1 FROM instagram_comments WHERE comment_id = $1', [id]);
+        if (!rowCount)
+            throw new common_1.NotFoundException('Izoh topilmadi');
+        const account = await instagramAccount();
+        if (!account)
+            throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
+        const config = instagramConfig();
+        const token = await instagramAccessToken(account);
+        try {
+            const url = new URL(config.graphBase + '/' + encodeURIComponent(id));
+            url.searchParams.set('hide', String(data.hidden));
+            await instagramFetch(url.toString(), { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+        }
+        catch (error) {
+            throw new common_1.ServiceUnavailableException(instagramCommentsError(error));
+        }
+        await database_1.pool.query('UPDATE instagram_comments SET hidden = $1 WHERE comment_id = $2', [data.hidden, id]);
+        return { ok: true };
+    }
+    // Post / Reel cover, streamed through the API (Instagram CDN links expire; refreshed on failure).
+    async instagramMediaThumbnail(rawId, res) {
+        const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const { rows } = await database_1.pool.query('SELECT thumbnail_url FROM instagram_media WHERE media_id = $1', [id]);
+        if (!rows[0])
+            throw new common_1.NotFoundException('Post topilmadi');
+        const allowed = (u) => { try {
+            const h = new URL(u).hostname;
+            return /(^|\.)(cdninstagram\.com|fbcdn\.net)$/.test(h);
+        }
+        catch {
+            return false;
+        } };
+        let link = rows[0].thumbnail_url || '';
+        let upstream = link && allowed(link) ? await fetch(link, { signal: AbortSignal.timeout(15000) }).catch(() => null) : null;
+        if (!upstream || !upstream.ok) {
+            try {
+                const account = await instagramAccount();
+                const config = instagramConfig();
+                const token = await instagramAccessToken(account);
+                const url = new URL(config.graphBase + '/' + encodeURIComponent(id));
+                url.searchParams.set('fields', 'thumbnail_url,media_url');
+                const fresh = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+                link = [fresh.thumbnail_url, fresh.media_url].find((u) => typeof u === 'string' && u.startsWith('https://')) || '';
+                if (link)
+                    await database_1.pool.query('UPDATE instagram_media SET thumbnail_url = $1 WHERE media_id = $2', [link.slice(0, 2000), id]);
+                upstream = link && allowed(link) ? await fetch(link, { signal: AbortSignal.timeout(15000) }).catch(() => null) : null;
+            }
+            catch {
+                upstream = null;
+            }
+        }
+        const type = upstream?.headers.get('content-type') || '';
+        if (!upstream || !upstream.ok || !upstream.body || !type.startsWith('image/'))
+            throw new common_1.NotFoundException('Rasm topilmadi');
+        res.setHeader('Content-Type', type);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const { Readable } = require('node:stream');
+        Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
     }
     async instagramWebhookVerify(mode, verifyToken, challenge, res) {
         const expected = process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN || '';
@@ -1595,6 +1850,52 @@ __decorate([
     __metadata("design:paramtypes", [String, Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "instagramSendMessage", null);
+__decorate([
+    (0, common_1.Get)('instagram/comments'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Query)('sync')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramComments", null);
+__decorate([
+    (0, common_1.Post)('instagram/comments/:id/reply'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Req)()),
+    __param(1, (0, common_1.Param)('id')),
+    __param(2, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramCommentReply", null);
+__decorate([
+    (0, common_1.Post)('instagram/comments/:id/private-reply'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Req)()),
+    __param(1, (0, common_1.Param)('id')),
+    __param(2, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramCommentPrivateReply", null);
+__decorate([
+    (0, common_1.Post)('instagram/comments/:id/hide'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramCommentHide", null);
+__decorate([
+    (0, common_1.Get)('instagram/media/:id/thumbnail'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramMediaThumbnail", null);
 __decorate([
     (0, common_1.Get)('instagram/webhook'),
     __param(0, (0, common_1.Query)('hub.mode')),

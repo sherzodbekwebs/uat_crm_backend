@@ -87,7 +87,7 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal((await req('/instagram/status')).data.setupReady, true);
         const igUrl = new URL((await req('/instagram/connect')).data.url);
         strict_1.default.equal(igUrl.origin + igUrl.pathname, 'https://www.instagram.com/oauth/authorize');
-        strict_1.default.equal(igUrl.searchParams.get('scope'), 'instagram_business_basic,instagram_business_manage_messages');
+        strict_1.default.equal(igUrl.searchParams.get('scope'), 'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments');
         strict_1.default.equal(igUrl.searchParams.get('config_id'), null);
         // Full Instagram Login callback against stubbed Meta endpoints.
         const realFetch = globalThis.fetch;
@@ -170,6 +170,47 @@ const pg_1 = __importDefault(require("pg"));
             strict_1.default.deepEqual([...new Uint8Array(await media.arrayBuffer())], [1, 2, 3, 4]);
             strict_1.default.equal((await fetch(base + '/instagram/messages/' + mediaMessage.id + '/attachments/1', { headers: { Authorization: 'Bearer ' + token } })).status, 404);
             strict_1.default.equal((await fetch(base + '/instagram/messages/' + mediaMessage.id + '/attachments/0')).status, 401);
+        }
+        finally {
+            globalThis.fetch = realFetch;
+        }
+        // Comments: a webhook comment on a Reel, a pulled thread, a public reply, a Direct reply.
+        const commentHook = JSON.stringify({ object: 'instagram', entry: [{ id: '777', time: Math.floor(Date.now() / 1000), changes: [{ field: 'comments', value: { id: '9001', text: 'Narxi qancha?', from: { id: '4242', username: 'mijoz_ali' }, media: { id: '5001', media_product_type: 'REELS' } } }] }] });
+        strict_1.default.equal((await fetch(base + '/instagram/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', 'test-secret').update(commentHook).digest('hex') }, body: commentHook })).status, 200);
+        let comments = (await req('/instagram/comments')).data;
+        strict_1.default.equal(comments.unanswered, 1);
+        strict_1.default.equal(comments.media[0].productType, 'REELS');
+        strict_1.default.equal(comments.media[0].comments[0].username, 'mijoz_ali');
+        const igCalls = [];
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input);
+            if (!url.startsWith('https://graph.instagram.com/'))
+                return realFetch(input, init);
+            igCalls.push({ url, body: String(init?.body || '') });
+            const path = new URL(url).pathname;
+            const body = path.endsWith('/777/media') ? { data: [{ id: '5001', caption: 'Yangi treyler', media_type: 'VIDEO', media_product_type: 'REELS', thumbnail_url: 'https://scontent.cdninstagram.com/t.jpg', permalink: 'https://www.instagram.com/reel/abc/', timestamp: new Date().toISOString(), comments_count: 2 }] }
+                : path.endsWith('/5001/comments') ? { data: [{ id: '9002', text: 'Lizing bormi?', username: 'mijoz_vali', from: { id: '4343', username: 'mijoz_vali' }, timestamp: new Date().toISOString(), replies: { data: [{ id: '9003', text: 'Ha, bor', username: 'uzautotrailer_official', from: { id: '777' }, timestamp: new Date().toISOString() }] } }] }
+                    : path.endsWith('/replies') ? { id: '9004' }
+                        : path.endsWith('/777/messages') ? { recipient_id: '4242', message_id: 'mm1' }
+                            : { success: true };
+            return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        });
+        try {
+            comments = (await req('/instagram/comments?sync=1')).data;
+            strict_1.default.equal(comments.syncError, '');
+            const reel = comments.media.find((m) => m.mediaId === '5001');
+            strict_1.default.equal(reel.caption, 'Yangi treyler');
+            strict_1.default.equal(reel.comments.length, 2);
+            strict_1.default.equal(reel.comments.find((c) => c.id === '9002').answered, true);
+            strict_1.default.equal(comments.unanswered, 1);
+            strict_1.default.equal((await req('/instagram/comments/9001/reply', 'POST', { text: 'Direct’ga yozdik' })).status, 201);
+            strict_1.default.ok(igCalls.some(c => c.url.includes('/9001/replies') && c.body.includes('Direct')));
+            strict_1.default.equal((await req('/instagram/comments')).data.unanswered, 0);
+            strict_1.default.equal((await req('/instagram/comments/9001/private-reply', 'POST', { text: 'Narxi: 100 mln' })).status, 201);
+            strict_1.default.ok(igCalls.some(c => c.url.endsWith('/777/messages') && c.body.includes('"comment_id":"9001"')));
+            strict_1.default.equal((await req('/instagram/comments/9001/private-reply', 'POST', { text: 'yana' })).status, 409);
+            strict_1.default.equal((await req('/instagram/comments/9002/hide', 'POST', { hidden: true })).status, 201);
+            strict_1.default.ok(igCalls.some(c => c.url.includes('/9002?hide=true')));
         }
         finally {
             globalThis.fetch = realFetch;
