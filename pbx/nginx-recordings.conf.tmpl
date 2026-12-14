@@ -1,0 +1,30 @@
+# Recordings for the CRM: https://${PBX_DOMAIN}/recordings/<id>.mp3?md5=...&expires=...
+# Only links signed by the CRM (PBX_EVENT_SECRET, a few minutes valid) work; see src/pbx.ts recordingUrl().
+server {
+    listen 80;
+    server_name ${PBX_DOMAIN};
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${PBX_DOMAIN};
+    ssl_certificate     /etc/letsencrypt/live/${PBX_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${PBX_DOMAIN}/privkey.pem;
+    server_tokens off;
+
+    location /recordings/ {
+        secure_link $arg_md5,$arg_expires;
+        secure_link_md5 "$secure_link_expires$uri ${PBX_EVENT_SECRET}";
+        if ($secure_link = "")  { return 403; }
+        if ($secure_link = "0") { return 410; }
+        alias /var/spool/asterisk/recordings/;
+        types { audio/mpeg mp3; }
+        default_type application/octet-stream;
+        add_header Cache-Control "private, max-age=300";
+    }
+
+    location / { return 404; }
+}

@@ -273,6 +273,60 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 404);
         strict_1.default.equal((await req('/leads')).data.some((l) => l.id === doomed.data.id), false);
         strict_1.default.equal(op3.status, 201);
+        // PBX: signed events, missed calls become call-backs, the call log and recordings.
+        process.env.PBX_EVENT_SECRET = 'e'.repeat(40);
+        process.env.PBX_SIP_SECRET = 's'.repeat(40);
+        process.env.PBX_WS_URL = 'wss://pbx.example.uz:8089/ws';
+        process.env.PBX_SIP_DOMAIN = 'pbx.example.uz';
+        process.env.PBX_RECORDINGS_URL = 'https://pbx.example.uz/recordings';
+        strict_1.default.deepEqual((await req('/pbx/me')).data, { enabled: false, reason: 'no_extension' });
+        strict_1.default.equal((await req('/admin/users/1', 'PUT', { name: 'Admin', role: 'admin', sipExtension: '1001' })).status, 200);
+        strict_1.default.equal((await req('/admin/users/' + op3.data.id, 'PUT', { name: 'Operator Three', role: 'operator', sipExtension: '1001' })).status, 409);
+        const me = (await req('/pbx/me')).data;
+        strict_1.default.equal(me.enabled, true);
+        strict_1.default.equal(me.extension, '1001');
+        strict_1.default.equal(me.password.length, 24);
+        const pbx = (body, secret = 'e'.repeat(40)) => { const raw = JSON.stringify(body); return fetch(base + '/pbx/events', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PBX-Signature': 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex') }, body: raw }); };
+        strict_1.default.equal((await pbx({ event: 'start', callId: 'x1', direction: 'inbound', phone: '998935550000' }, 'wrong-secret-wrong-secret-wrong-secret!!')).status, 401);
+        // unknown number, nobody answers -> a new lead with a call-back for now
+        strict_1.default.equal((await pbx({ event: 'start', callId: 'c1', direction: 'inbound', phone: '998935550000' })).status, 200);
+        strict_1.default.equal((await pbx({ event: 'end', callId: 'c1', direction: 'inbound', phone: '998935550000', status: 'missed', duration: 0 })).status, 200);
+        const missedLead = (await req('/leads')).data.find((l) => l.phone === '+998935550000');
+        strict_1.default.ok(missedLead);
+        strict_1.default.equal(missedLead.source, 'phone');
+        strict_1.default.ok(missedLead.followUpAt);
+        strict_1.default.match(missedLead.notes, /javobsiz qo‘ng‘iroq/);
+        // the same customer calls again and is answered by extension 1001 -> logged on that lead, no new lead
+        await pbx({ event: 'start', callId: 'c2', direction: 'inbound', phone: '+998 93 555 00 00' });
+        await pbx({ event: 'answer', callId: 'c2', direction: 'inbound', phone: '+998935550000', extension: '1001' });
+        await pbx({ event: 'end', callId: 'c2', direction: 'inbound', phone: '+998935550000', extension: '1001', status: 'answered', duration: 95, recording: 'c2.mp3' });
+        strict_1.default.equal((await req('/leads')).data.filter((l) => l.phone === '+998935550000').length, 1);
+        const log = (await req('/calls?leadId=' + missedLead.id)).data;
+        strict_1.default.equal(log.length, 2);
+        strict_1.default.equal(log[0].status, 'answered');
+        strict_1.default.equal(log[0].duration, 95);
+        strict_1.default.equal(log[0].operator, 'Admin');
+        strict_1.default.equal(log[0].hasRecording, true);
+        // recordings are fetched from the PBX with a signed link
+        let asked = '';
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input);
+            if (!url.startsWith('https://pbx.example.uz/'))
+                return realFetch(input, init);
+            asked = url;
+            return new Response(new Uint8Array([7, 7, 7]), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+        });
+        try {
+            const audio = await fetch(base + '/calls/' + log[0].id + '/recording', { headers: { Authorization: 'Bearer ' + token } });
+            strict_1.default.equal(audio.status, 200);
+            strict_1.default.equal(audio.headers.get('content-type'), 'audio/mpeg');
+            strict_1.default.match(asked, /^https:\/\/pbx\.example\.uz\/recordings\/c2\.mp3\?md5=[A-Za-z0-9_-]{22}&expires=\d+$/);
+        }
+        finally {
+            globalThis.fetch = realFetch;
+        }
+        for (const key of ['PBX_EVENT_SECRET', 'PBX_SIP_SECRET', 'PBX_WS_URL', 'PBX_SIP_DOMAIN', 'PBX_RECORDINGS_URL'])
+            delete process.env[key];
     }
     finally {
         await app.close();

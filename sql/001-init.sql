@@ -60,3 +60,24 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 -- Instagram profile picture of the customer, refreshed at most weekly.
 ALTER TABLE instagram_conversations ADD COLUMN IF NOT EXISTS sender_profile_pic TEXT;
 ALTER TABLE instagram_conversations ADD COLUMN IF NOT EXISTS profile_checked_at TIMESTAMPTZ;
+-- Calls through the company's own PBX (Asterisk). pbx_id is the PBX's unique call id.
+CREATE TABLE IF NOT EXISTS calls (
+ id BIGSERIAL PRIMARY KEY,
+ pbx_id TEXT NOT NULL UNIQUE,
+ direction TEXT NOT NULL CHECK (direction IN ('inbound','outbound')),
+ customer_phone TEXT NOT NULL DEFAULT '',
+ extension TEXT NOT NULL DEFAULT '',
+ user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+ status TEXT NOT NULL DEFAULT 'ringing',
+ started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ answered_at TIMESTAMPTZ,
+ ended_at TIMESTAMPTZ,
+ duration_sec INTEGER NOT NULL DEFAULT 0,
+ recording TEXT,
+ lead_id UUID REFERENCES leads(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS calls_started_idx ON calls(started_at DESC);
+CREATE INDEX IF NOT EXISTS calls_phone_idx ON calls(customer_phone);
+CREATE INDEX IF NOT EXISTS calls_lead_idx ON calls(lead_id);
+-- The PBX extension (e.g. 1001) of each CRM user who takes calls.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS sip_extension TEXT;

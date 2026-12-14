@@ -40,6 +40,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { z } from 'zod';
 
 import { pool, migrate } from './database';
+import { pbxConfig, verifyPbxSignature, sipPassword, recordingUrl, normalizePhone, phoneKey } from './pbx';
 import { leadSchema, normalizeProducts } from './validation';
 import { PRIVACY_HTML, DATA_DELETION_HTML } from './legal';
 
@@ -663,6 +664,60 @@ function mapped(row: any) {
 // 6. API CONTROLLER
 // ========================================
 
+// ========================================
+// PBX (own Asterisk) — shared helpers
+// ========================================
+
+// Give a new lead to the active user with the fewest open leads (admins only if no operators).
+async function pickLeadOwner(client: any): Promise<{ id: number } | null> {
+  return (await client.query(
+    "SELECT u.id, u.role, count(l.id)::int AS open_leads FROM users u " +
+    "LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text AND l.data->>'status' NOT IN ('won','lost') " +
+    "WHERE u.deleted_at IS NULL GROUP BY u.id, u.role ORDER BY (u.role = 'admin'), open_leads, u.id LIMIT 1",
+  )).rows[0] || null;
+}
+
+// The customer's lead by phone: an open one first, then the newest.
+async function findLeadByPhone(client: any, phone: string) {
+  const key = phoneKey(phone);
+  if (key.length !== 9) return null;
+  const { rows } = await client.query("SELECT id, data, version FROM leads WHERE data->>'phone' LIKE $1 ORDER BY created_at DESC", ['%' + key]);
+  return rows.find((row: any) => !['won', 'lost'].includes(row.data?.status)) || rows[0] || null;
+}
+
+const MISSED_STATUSES = new Set(['missed', 'busy', 'failed', 'after_hours', 'no_answer']);
+const tashkentTime = (date: Date) => date.toLocaleString('ru-RU', { timeZone: 'Asia/Tashkent', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+// A missed inbound call must not be lost: the customer's lead gets a call-back reminder for now,
+// or, for an unknown number, a new lead is created with that reminder.
+async function recordMissedCall(client: any, call: { id: number; customer_phone: string; started_at: Date; status: string }) {
+  const phone = call.customer_phone;
+  if (phoneKey(phone).length !== 9) return null;
+  const when = tashkentTime(new Date(call.started_at));
+  const why = call.status === 'after_hours' ? 'ish vaqtidan tashqari' : 'javobsiz';
+  const lead = await findLeadByPhone(client, phone);
+  if (lead) {
+    const notes = [lead.data.notes, `[Telefon] ${when} — ${why} qo‘ng‘iroq`].filter(Boolean).join('\n').slice(0, 5000);
+    const reopen = ['won', 'lost'].includes(lead.data.status) ? {} : { followUpAt: new Date().toISOString() };
+    await client.query('UPDATE leads SET data = $1, version = version + 1, updated_at = NOW() WHERE id = $2', [{ ...lead.data, ...reopen, notes }, lead.id]);
+    await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [lead.id, lead.data.operatorId, `Javobsiz qo‘ng‘iroq (${when})`]);
+    return lead.id;
+  }
+  const owner = await pickLeadOwner(client);
+  if (!owner) return null;
+  const { randomUUID } = require('node:crypto');
+  const id = randomUUID();
+  const data = {
+    fullName: 'Qo‘ng‘iroq ' + phone, company: '', industry: 'Aniqlanmagan', region: 'Aniqlanmagan', city: 'Aniqlanmagan',
+    customerType: '', products: [{ id: 'call', name: 'Aniqlanmagan' }], paymentType: 'undecided', offerSent: 'no',
+    rejectionReason: '', rejectionOther: '', phone, source: 'phone', sourceOther: '', operatorId: owner.id, status: 'new',
+    notes: `[Telefon] ${when} — ${why} qo‘ng‘iroq`, followUpAt: new Date().toISOString(), amount: 0,
+  };
+  await client.query('INSERT INTO leads (id, data, created_by) VALUES ($1, $2, $3)', [id, data, owner.id]);
+  await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [id, owner.id, 'Lead javobsiz qo‘ng‘iroqdan yaratildi']);
+  return id;
+}
+
 @Controller('api')
 class ApiController {
   constructor(
@@ -1051,6 +1106,121 @@ class ApiController {
   // POST /api/auth/login
   // ----------------------------------------
 
+  // ----------------------------------------
+  // PBX: events from Asterisk, call log, recordings, the browser phone's settings
+  // ----------------------------------------
+
+  @Post('pbx/events')
+  @HttpCode(200)
+  async pbxEvent(@Req() req: any, @Body() body: unknown) {
+    const config = pbxConfig();
+    if (!config) throw new ServiceUnavailableException('ATS sozlanmagan');
+    if (!verifyPbxSignature(req.rawBody, String(req.headers?.['x-pbx-signature'] || ''), config.eventSecret)) {
+      throw new UnauthorizedException('ATS imzosi noto‘g‘ri');
+    }
+    const e = parse(z.object({
+      event: z.enum(['start', 'answer', 'end']),
+      callId: z.string().trim().min(1).max(120),
+      direction: z.enum(['inbound', 'outbound']),
+      phone: z.string().trim().max(40).optional().default(''),
+      extension: z.string().trim().max(20).optional().default(''),
+      status: z.enum(['answered', 'missed', 'busy', 'failed', 'no_answer', 'after_hours', 'forwarded']).optional(),
+      duration: z.coerce.number().int().min(0).max(86400).optional(),
+      recording: z.string().regex(/^[A-Za-z0-9._-]{1,200}$/).optional(),
+    }).passthrough(), body);
+    const phone = normalizePhone(e.phone || "");
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const userId = e.extension ? (await client.query('SELECT id FROM users WHERE sip_extension = $1 AND deleted_at IS NULL', [e.extension])).rows[0]?.id ?? null : null;
+      let call = (await client.query('SELECT * FROM calls WHERE pbx_id = $1 FOR UPDATE', [e.callId])).rows[0];
+      if (!call) {
+        const lead = phone ? await findLeadByPhone(client, phone) : null;
+        call = (await client.query(
+          'INSERT INTO calls (pbx_id, direction, customer_phone, extension, user_id, status, lead_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
+          [e.callId, e.direction, phone, e.extension, userId, 'ringing', lead?.id ?? null],
+        )).rows[0];
+      }
+      if (e.event === 'answer') {
+        call = (await client.query(
+          "UPDATE calls SET status = 'answered', answered_at = COALESCE(answered_at, NOW()), extension = COALESCE(NULLIF($2::text, ''), extension), user_id = COALESCE($3::int, user_id) WHERE id = $1 RETURNING *",
+          [call.id, e.extension, userId],
+        )).rows[0];
+      }
+      if (e.event === 'end') {
+        const status = e.status || (call.answered_at ? 'answered' : 'missed');
+        call = (await client.query(
+          'UPDATE calls SET status = $2, ended_at = NOW(), duration_sec = $3, recording = COALESCE($4::text, recording), extension = COALESCE(NULLIF($5::text, \'\'), extension), user_id = COALESCE($6::int, user_id) WHERE id = $1 RETURNING *',
+          [call.id, status, e.duration ?? 0, e.recording ?? null, e.extension, userId],
+        )).rows[0];
+        if (call.direction === 'inbound' && MISSED_STATUSES.has(status)) {
+          const leadId = await recordMissedCall(client, call);
+          if (leadId && !call.lead_id) await client.query('UPDATE calls SET lead_id = $2 WHERE id = $1', [call.id, leadId]);
+        }
+      }
+      await client.query('COMMIT');
+      return { ok: true, id: call.id };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  // What the browser phone needs to register: only for users with an extension.
+  @Get('pbx/me')
+  @UseGuards(AuthGuard)
+  async pbxMe(@Req() req: AuthRequest) {
+    const config = pbxConfig();
+    if (!config) return { enabled: false, reason: 'not_configured' };
+    const ext = (await pool.query('SELECT sip_extension FROM users WHERE id = $1', [req.user.id])).rows[0]?.sip_extension;
+    if (!ext) return { enabled: false, reason: 'no_extension' };
+    return { enabled: true, wsUrl: config.wsUrl, domain: config.sipDomain, extension: ext, password: sipPassword(config.sipSecret, ext) };
+  }
+
+  @Get('calls')
+  @UseGuards(AuthGuard)
+  async callList(@Query('leadId') leadId?: string, @Query('phone') phone?: string, @Query('limit') rawLimit?: string) {
+    const limit = Math.min(Math.max(Number(rawLimit) || 50, 1), 500);
+    const where: string[] = [];
+    const params: any[] = [];
+    if (leadId) { params.push(parse(idSchema, leadId)); where.push(`(c.lead_id = $${params.length}`); }
+    if (phone && phoneKey(phone).length === 9) { params.push('%' + phoneKey(phone)); where.push(`${leadId ? 'OR' : '('} c.customer_phone LIKE $${params.length}`); }
+    const filter = where.length ? 'WHERE ' + where.join(' ') + ')' : '';
+    params.push(limit);
+    const { rows } = await pool.query(
+      `SELECT c.id, c.direction, c.customer_phone AS phone, c.extension, c.status, c.started_at AS "startedAt", c.answered_at AS "answeredAt", ` +
+      `c.ended_at AS "endedAt", c.duration_sec AS duration, (c.recording IS NOT NULL) AS "hasRecording", c.lead_id AS "leadId", u.name AS operator ` +
+      `FROM calls c LEFT JOIN users u ON u.id = c.user_id ${filter} ORDER BY c.started_at DESC LIMIT $${params.length}`,
+      params,
+    );
+    return rows;
+  }
+
+  @Get('calls/:id/recording')
+  @UseGuards(AuthGuard)
+  async callRecording(@Param('id') rawId: string, @Res() res: any) {
+    const config = pbxConfig();
+    if (!config?.recordingsUrl) throw new ServiceUnavailableException('ATS sozlanmagan');
+    const id = parse(z.coerce.number().int().positive(), rawId);
+    const file = (await pool.query('SELECT recording FROM calls WHERE id = $1', [id])).rows[0]?.recording;
+    if (!file) throw new NotFoundException('Yozuv yo‘q');
+    let upstream: Response;
+    try {
+      upstream = await fetch(recordingUrl(config, file), { signal: AbortSignal.timeout(30000) });
+    } catch {
+      throw new ServiceUnavailableException('ATS serveri javob bermadi');
+    }
+    if (!upstream.ok || !upstream.body) throw new NotFoundException('Yozuv topilmadi');
+    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
+    const size = upstream.headers.get('content-length');
+    if (size) res.setHeader('Content-Length', size);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    const { Readable } = require('node:stream');
+    Readable.fromWeb(upstream.body as any).on('error', () => res.destroy()).pipe(res);
+  }
+
   // Leads from the public website (uzautotrailer.uz forms). No login: the site posts here
   // from the visitor's browser. Guarded by a per-IP rate limit (see start()), a honeypot field,
   // strict validation and de-duplication: a repeat from the same phone within 24 hours is added
@@ -1089,12 +1259,7 @@ class ApiController {
         await client.query('COMMIT');
         return { ok: true, duplicate: true };
       }
-      // Give the lead to the active user with the fewest open leads (admins only if no operators).
-      const owner = (await client.query(
-        "SELECT u.id, u.role, count(l.id)::int AS open_leads FROM users u " +
-        "LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text AND l.data->>'status' NOT IN ('won','lost') " +
-        "WHERE u.deleted_at IS NULL GROUP BY u.id, u.role ORDER BY (u.role = 'admin'), open_leads, u.id LIMIT 1",
-      )).rows[0];
+      const owner = await pickLeadOwner(client);
       if (!owner) throw new ServiceUnavailableException('CRM foydalanuvchisi yo‘q');
       const lead = {
         fullName: data.name, company: '', industry: 'Aniqlanmagan', region: 'Aniqlanmagan', city: 'Aniqlanmagan',
@@ -1162,7 +1327,7 @@ class ApiController {
   @UseGuards(AuthGuard)
   async adminUsers(@Req() req: AuthRequest) {
     if (req.user.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
-    return (await pool.query("SELECT u.id, u.username, u.name, u.role, count(l.id)::int AS \"leadCount\" FROM users u LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text WHERE u.deleted_at IS NULL GROUP BY u.id, u.username, u.name, u.role ORDER BY u.id")).rows;
+    return (await pool.query("SELECT u.id, u.username, u.name, u.role, u.sip_extension AS \"sipExtension\", count(l.id)::int AS \"leadCount\" FROM users u LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text WHERE u.deleted_at IS NULL GROUP BY u.id, u.username, u.name, u.role, u.sip_extension ORDER BY u.id")).rows;
   }
 
   @Post('admin/users')
@@ -1189,7 +1354,7 @@ class ApiController {
   async updateUser(@Param('id') rawId: string, @Body() body: unknown, @Req() req: AuthRequest) {
     if (req.user.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
     const id = parse(z.coerce.number().int().positive(), rawId);
-    const data = parse(z.object({ name:z.string().trim().min(2).max(120), role:z.enum(['admin','operator']), password:z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes').optional() }).strict(),body);
+    const data = parse(z.object({ name:z.string().trim().min(2).max(120), role:z.enum(['admin','operator']), password:z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes').optional(), sipExtension:z.string().trim().regex(/^\d{3,5}$/, 'Ichki raqam 3–5 ta raqamdan iborat bo‘lsin').nullable().optional().or(z.literal('').transform(() => null)) }).strict(),body);
     if (id === req.user.id && data.role !== 'admin') throw new BadRequestException('O‘z administrator huquqingizni olib tashlay olmaysiz');
     const passwordHash = data.password ? await hash(data.password,12) : null;
     const client = await pool.connect();
@@ -1198,7 +1363,13 @@ class ApiController {
       await client.query('SELECT pg_advisory_xact_lock(8241002)');
       const actor = (await client.query('SELECT role FROM users WHERE id=$1',[req.user.id])).rows[0];
       if (actor?.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
-      const result = await client.query('UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash) WHERE id=$4 AND deleted_at IS NULL RETURNING id,username,name,role',[data.name,data.role,passwordHash,id]);
+      if (data.sipExtension) {
+        const taken = await client.query('SELECT 1 FROM users WHERE sip_extension = $1 AND id <> $2 AND deleted_at IS NULL', [data.sipExtension, id]);
+        if (taken.rowCount) throw new ConflictException('Bu ichki raqam boshqa foydalanuvchiga biriktirilgan');
+      }
+      const result = await client.query(
+        'UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash),sip_extension=CASE WHEN $5::boolean THEN $6::text ELSE sip_extension END WHERE id=$4 AND deleted_at IS NULL RETURNING id,username,name,role,sip_extension AS "sipExtension"',
+        [data.name,data.role,passwordHash,id,data.sipExtension!==undefined,data.sipExtension ?? null]);
       if (!result.rowCount) throw new NotFoundException('Foydalanuvchi topilmadi');
       await client.query('COMMIT');
       return result.rows[0];
@@ -1237,7 +1408,7 @@ class ApiController {
             [lead.id, req.user.id, `Mas’ul operator: ${target.name} → ${heir.name} (foydalanuvchi o‘chirildi)`]);
         }
       }
-      await client.query('UPDATE users SET deleted_at = NOW(), username = $1 WHERE id = $2', [`${target.username}#deleted-${id}`, id]);
+      await client.query('UPDATE users SET deleted_at = NOW(), username = $1, sip_extension = NULL WHERE id = $2', [`${target.username}#deleted-${id}`, id]);
       await client.query('COMMIT');
       return { ok: true, transferred: owned.rowCount || 0, transferTo: heir?.id ?? null };
     } catch (error) {

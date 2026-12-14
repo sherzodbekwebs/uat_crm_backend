@@ -17,7 +17,7 @@ def deploy():
     root = Path('release')
     files = [root / name for name in (
         'app.js', 'package.json', 'package-lock.json',
-        'dist/main.js', 'dist/database.js', 'dist/validation.js', 'dist/legal.js',
+        'dist/main.js', 'dist/database.js', 'dist/validation.js', 'dist/legal.js', 'dist/pbx.js',
         'sql/001-init.sql',
     )]
     for file in files:

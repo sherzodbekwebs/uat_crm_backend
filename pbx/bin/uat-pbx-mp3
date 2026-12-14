@@ -1,0 +1,13 @@
+#!/bin/bash
+# Runs when a call recording finishes (MixMonitor): WAV -> MP3 in the folder nginx serves.
+# About 0.5 MB per minute of talk. Recordings are kept; see README for disk and archiving.
+set -u
+id=$(printf '%s' "${1:-}" | tr -cd '0-9.')
+[ -n "$id" ] || exit 0
+src="/var/spool/asterisk/monitor/$id.wav"
+dst="/var/spool/asterisk/recordings/$id.mp3"
+[ -s "$src" ] || exit 0
+if lame --quiet -V 6 "$src" "$dst"; then
+  chmod 640 "$dst"
+  rm -f "$src"
+fi

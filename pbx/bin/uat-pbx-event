@@ -1,0 +1,34 @@
+#!/bin/bash
+# Sends one call event to the CRM, signed with PBX_EVENT_SECRET. Called from the dialplan:
+#   uat-pbx-event <start|answer|end> <callId> <inbound|outbound> <phone> [extension] [status] [seconds] [recording]
+# Returns at once; delivery (3 tries) runs in the background so the call is never held up.
+# Undelivered events are kept in /var/log/asterisk/crm-failed.log.
+set -u
+set -a; . /etc/uat-pbx.env; set +a
+
+event=${1:-}; call_id=${2:-}; direction=${3:-}; phone=${4:-}
+extension=${5:-}; status=${6:-}; seconds=${7:-}; recording=${8:-}
+case "$event" in start|answer|end) ;; *) exit 0 ;; esac
+
+json=$(jq -nc \
+  --arg event "$event" --arg callId "$call_id" --arg direction "$direction" --arg phone "$phone" \
+  --arg extension "$extension" --arg status "$status" --arg seconds "$seconds" --arg recording "$recording" \
+  '{event:$event, callId:$callId, direction:$direction, phone:$phone, extension:$extension}
+   + (if $status != "" then {status:$status} else {} end)
+   + (if ($seconds | test("^[0-9]+$")) then {duration:($seconds|tonumber)} else {} end)
+   + (if $recording != "" then {recording:$recording} else {} end)')
+
+signature=$(printf '%s' "$json" | openssl dgst -sha256 -hmac "$PBX_EVENT_SECRET" | awk '{print $NF}')
+
+(
+  for attempt in 1 2 3; do
+    if curl -fsS -m 10 -X POST "$CRM_EVENTS_URL" \
+         -H 'Content-Type: application/json' -H "X-PBX-Signature: sha256=$signature" \
+         --data "$json" >/dev/null 2>&1; then
+      exit 0
+    fi
+    sleep $((attempt * 5))
+  done
+  echo "$(date -Is) $json" >> /var/log/asterisk/crm-failed.log
+) >/dev/null 2>&1 &
+exit 0

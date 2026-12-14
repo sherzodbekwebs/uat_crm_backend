@@ -185,5 +185,41 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 404);
         assert.equal((await req('/leads')).data.some((l: any) => l.id === doomed.data.id), false);
         assert.equal(op3.status, 201);
+
+        // PBX: signed events, missed calls become call-backs, the call log and recordings.
+        process.env.PBX_EVENT_SECRET = 'e'.repeat(40); process.env.PBX_SIP_SECRET = 's'.repeat(40);
+        process.env.PBX_WS_URL = 'wss://pbx.example.uz:8089/ws'; process.env.PBX_SIP_DOMAIN = 'pbx.example.uz'; process.env.PBX_RECORDINGS_URL = 'https://pbx.example.uz/recordings';
+        assert.deepEqual((await req('/pbx/me')).data, { enabled: false, reason: 'no_extension' });
+        assert.equal((await req('/admin/users/1', 'PUT', { name: 'Admin', role: 'admin', sipExtension: '1001' })).status, 200);
+        assert.equal((await req('/admin/users/' + op3.data.id, 'PUT', { name: 'Operator Three', role: 'operator', sipExtension: '1001' })).status, 409);
+        const me = (await req('/pbx/me')).data; assert.equal(me.enabled, true); assert.equal(me.extension, '1001'); assert.equal(me.password.length, 24);
+        const pbx = (body: any, secret = 'e'.repeat(40)) => { const raw = JSON.stringify(body); return fetch(base + '/pbx/events', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PBX-Signature': 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex') }, body: raw }); };
+        assert.equal((await pbx({ event: 'start', callId: 'x1', direction: 'inbound', phone: '998935550000' }, 'wrong-secret-wrong-secret-wrong-secret!!')).status, 401);
+        // unknown number, nobody answers -> a new lead with a call-back for now
+        assert.equal((await pbx({ event: 'start', callId: 'c1', direction: 'inbound', phone: '998935550000' })).status, 200);
+        assert.equal((await pbx({ event: 'end', callId: 'c1', direction: 'inbound', phone: '998935550000', status: 'missed', duration: 0 })).status, 200);
+        const missedLead = (await req('/leads')).data.find((l: any) => l.phone === '+998935550000');
+        assert.ok(missedLead); assert.equal(missedLead.source, 'phone'); assert.ok(missedLead.followUpAt); assert.match(missedLead.notes, /javobsiz qo‘ng‘iroq/);
+        // the same customer calls again and is answered by extension 1001 -> logged on that lead, no new lead
+        await pbx({ event: 'start', callId: 'c2', direction: 'inbound', phone: '+998 93 555 00 00' });
+        await pbx({ event: 'answer', callId: 'c2', direction: 'inbound', phone: '+998935550000', extension: '1001' });
+        await pbx({ event: 'end', callId: 'c2', direction: 'inbound', phone: '+998935550000', extension: '1001', status: 'answered', duration: 95, recording: 'c2.mp3' });
+        assert.equal((await req('/leads')).data.filter((l: any) => l.phone === '+998935550000').length, 1);
+        const log = (await req('/calls?leadId=' + missedLead.id)).data;
+        assert.equal(log.length, 2); assert.equal(log[0].status, 'answered'); assert.equal(log[0].duration, 95); assert.equal(log[0].operator, 'Admin'); assert.equal(log[0].hasRecording, true);
+        // recordings are fetched from the PBX with a signed link
+        let asked = '';
+        globalThis.fetch = (async (input: any, init?: any) => {
+            const url = String(input);
+            if (!url.startsWith('https://pbx.example.uz/')) return realFetch(input, init);
+            asked = url;
+            return new Response(new Uint8Array([7, 7, 7]), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+        }) as typeof fetch;
+        try {
+            const audio = await fetch(base + '/calls/' + log[0].id + '/recording', { headers: { Authorization: 'Bearer ' + token } });
+            assert.equal(audio.status, 200); assert.equal(audio.headers.get('content-type'), 'audio/mpeg');
+            assert.match(asked, /^https:\/\/pbx\.example\.uz\/recordings\/c2\.mp3\?md5=[A-Za-z0-9_-]{22}&expires=\d+$/);
+        } finally { globalThis.fetch = realFetch; }
+        for (const key of ['PBX_EVENT_SECRET', 'PBX_SIP_SECRET', 'PBX_WS_URL', 'PBX_SIP_DOMAIN', 'PBX_RECORDINGS_URL']) delete process.env[key];
     } finally { await app.close(); await pool.end(); }
 });
