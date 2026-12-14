@@ -1380,6 +1380,19 @@ class ApiController {
   // PUT /api/leads/:id
   // ----------------------------------------
 
+  // Permanently removes a lead and its history. Administrators only.
+  @Delete('leads/:id')
+  @UseGuards(AuthGuard)
+  async removeLead(@Param('id') rawId: string, @Req() req: AuthRequest) {
+    if (req.user.role !== 'admin') throw new ForbiddenException('Leadni faqat administrator o‘chira oladi');
+    const id = parse(idSchema, rawId);
+    const { rows } = await pool.query('DELETE FROM leads WHERE id = $1 RETURNING id, data', [id]);
+    if (!rows[0]) throw new NotFoundException('Lead topilmadi');
+    // There is no audit table; keep a trace in the server log.
+    console.log('[leads] deleted', JSON.stringify({ id, by: req.user.id, name: rows[0].data?.fullName, at: new Date().toISOString() }));
+    return { ok: true };
+  }
+
   @Put('leads/:id')
   @UseGuards(AuthGuard)
   async update(

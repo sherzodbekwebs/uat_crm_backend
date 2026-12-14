@@ -174,5 +174,16 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/admin/users')).data.some((u: any) => u.id === staff.data.id), false);
         assert.equal((await req('/users')).data.some((u: any) => u.id === staff.data.id), false);
         assert.equal((await req('/leads', 'POST', { ...d, phone: '+998901234500', operatorId: staff.data.id })).status, 400);
+
+        // Only administrators can delete a lead; its history goes with it.
+        const doomed = await req('/leads', 'POST', { ...d, phone: '+998901234599' }); assert.equal(doomed.status, 201);
+        const op3 = await req('/admin/users','POST',{username:'operator3',name:'Operator Three',role:'operator',password:'operator-three-password'});
+        token = (await req('/auth/login','POST',{username:'operator3',password:'operator-three-password'})).data.token;
+        assert.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 403);
+        token = adminToken;
+        assert.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 200);
+        assert.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 404);
+        assert.equal((await req('/leads')).data.some((l: any) => l.id === doomed.data.id), false);
+        assert.equal(op3.status, 201);
     } finally { await app.close(); await pool.end(); }
 });

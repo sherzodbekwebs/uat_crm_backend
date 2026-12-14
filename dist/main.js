@@ -1179,6 +1179,18 @@ let ApiController = class ApiController {
     // UPDATE LEAD
     // PUT /api/leads/:id
     // ----------------------------------------
+    // Permanently removes a lead and its history. Administrators only.
+    async removeLead(rawId, req) {
+        if (req.user.role !== 'admin')
+            throw new common_1.ForbiddenException('Leadni faqat administrator o‘chira oladi');
+        const id = parse(idSchema, rawId);
+        const { rows } = await database_1.pool.query('DELETE FROM leads WHERE id = $1 RETURNING id, data', [id]);
+        if (!rows[0])
+            throw new common_1.NotFoundException('Lead topilmadi');
+        // There is no audit table; keep a trace in the server log.
+        console.log('[leads] deleted', JSON.stringify({ id, by: req.user.id, name: rows[0].data?.fullName, at: new Date().toISOString() }));
+        return { ok: true };
+    }
     async update(rawId, body, req) {
         const id = parse(idSchema, rawId);
         const payload = parse(zod_1.z.object({
@@ -1493,6 +1505,15 @@ __decorate([
     __metadata("design:paramtypes", [Object, Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "create", null);
+__decorate([
+    (0, common_1.Delete)('leads/:id'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Req)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "removeLead", null);
 __decorate([
     (0, common_1.Put)('leads/:id'),
     (0, common_1.UseGuards)(AuthGuard),

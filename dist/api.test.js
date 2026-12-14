@@ -261,6 +261,17 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal((await req('/admin/users')).data.some((u) => u.id === staff.data.id), false);
         strict_1.default.equal((await req('/users')).data.some((u) => u.id === staff.data.id), false);
         strict_1.default.equal((await req('/leads', 'POST', { ...d, phone: '+998901234500', operatorId: staff.data.id })).status, 400);
+        // Only administrators can delete a lead; its history goes with it.
+        const doomed = await req('/leads', 'POST', { ...d, phone: '+998901234599' });
+        strict_1.default.equal(doomed.status, 201);
+        const op3 = await req('/admin/users', 'POST', { username: 'operator3', name: 'Operator Three', role: 'operator', password: 'operator-three-password' });
+        token = (await req('/auth/login', 'POST', { username: 'operator3', password: 'operator-three-password' })).data.token;
+        strict_1.default.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 403);
+        token = adminToken;
+        strict_1.default.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 200);
+        strict_1.default.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 404);
+        strict_1.default.equal((await req('/leads')).data.some((l) => l.id === doomed.data.id), false);
+        strict_1.default.equal(op3.status, 201);
     }
     finally {
         await app.close();
