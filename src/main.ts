@@ -537,8 +537,16 @@ async function persistInstagramCommentChange(entry: any, change: any) {
   return inserted ? 'comment_saved' : 'comment_duplicate';
 }
 
-// Pull recent media and their comments (catch-up for anything the webhook missed).
+// Pull our posts and their comments (catch-up for anything the webhook missed).
+// Every few hours (and the first time) all posts are walked page by page; in between only the
+// newest page. Comments are fetched only for posts whose comment count changed since last time.
 let instagramCommentsSyncedAt = 0;
+let instagramFullSyncAt = 0;
+const IG_FULL_SYNC_MS = 6 * 60 * 60 * 1000;
+function instagramNextPage(next: unknown) {
+  if (typeof next !== 'string') return '';
+  try { return new URL(next).hostname === 'graph.instagram.com' ? next : ''; } catch { return ''; }
+}
 async function syncInstagramComments(force = false) {
   if (!force && Date.now() - instagramCommentsSyncedAt < 60_000) return { skipped: true };
   const account = await instagramAccount();
@@ -547,36 +555,51 @@ async function syncInstagramComments(force = false) {
   const token = await instagramAccessToken(account);
   const auth = { headers: { Authorization: 'Bearer ' + token } };
   instagramCommentsSyncedAt = Date.now();
-  let media: any;
+  const full = force || Date.now() - instagramFullSyncAt > IG_FULL_SYNC_MS;
+  const media: any[] = [];
   try {
-    const url = new URL(config.graphBase + '/' + encodeURIComponent(account.ig_user_id) + '/media');
-    url.searchParams.set('fields', 'id,caption,media_type,media_product_type,thumbnail_url,media_url,permalink,timestamp,comments_count');
-    url.searchParams.set('limit', '25');
-    media = await instagramFetch(url.toString(), auth);
+    const first = new URL(config.graphBase + '/' + encodeURIComponent(account.ig_user_id) + '/media');
+    first.searchParams.set('fields', 'id,caption,media_type,media_product_type,thumbnail_url,media_url,permalink,timestamp,comments_count');
+    first.searchParams.set('limit', full ? '50' : '25');
+    let url = first.toString();
+    for (let page = 0; url && page < (full ? 40 : 1); page++) {
+      const result: any = await instagramFetch(url, auth);
+      media.push(...(Array.isArray(result?.data) ? result.data : []));
+      url = instagramNextPage(result?.paging?.next);
+    }
   } catch (error: any) {
     instagramCommentsSyncedAt = 0;
     throw new ServiceUnavailableException(instagramCommentsError(error));
   }
+  if (full) instagramFullSyncAt = Date.now();
+  const known = await pool.query('SELECT media_id, comments_synced_count FROM instagram_media');
+  const syncedCount = new Map(known.rows.map((r: any) => [r.media_id, r.comments_synced_count]));
   let saved = 0;
-  for (const m of (Array.isArray(media?.data) ? media.data : [])) {
+  for (const m of media) {
     await saveInstagramMedia(m);
-    if (!Number(m.comments_count)) continue;
+    const count = Number(m.comments_count) || 0;
+    if (!count || syncedCount.get(String(m.id)) === count) continue;
     try {
-      const url = new URL(config.graphBase + '/' + encodeURIComponent(m.id) + '/comments');
-      url.searchParams.set('fields', 'id,text,timestamp,username,from,hidden,replies{id,text,timestamp,username,from,hidden}');
-      url.searchParams.set('limit', '50');
-      const comments: any = await instagramFetch(url.toString(), auth);
-      for (const c of (Array.isArray(comments?.data) ? comments.data : [])) {
-        if (await saveInstagramComment(account, { id: c.id, mediaId: m.id, fromId: c?.from?.id, username: c.username || c?.from?.username, text: c.text, createdAt: c.timestamp, hidden: c.hidden })) saved++;
-        for (const r of (Array.isArray(c?.replies?.data) ? c.replies.data : [])) {
-          if (await saveInstagramComment(account, { id: r.id, mediaId: m.id, parentId: c.id, fromId: r?.from?.id, username: r.username || r?.from?.username, text: r.text, createdAt: r.timestamp, hidden: r.hidden })) saved++;
+      const first = new URL(config.graphBase + '/' + encodeURIComponent(m.id) + '/comments');
+      first.searchParams.set('fields', 'id,text,timestamp,username,from,hidden,replies{id,text,timestamp,username,from,hidden}');
+      first.searchParams.set('limit', '50');
+      let url = first.toString();
+      for (let page = 0; url && page < 20; page++) {
+        const comments: any = await instagramFetch(url, auth);
+        for (const c of (Array.isArray(comments?.data) ? comments.data : [])) {
+          if (await saveInstagramComment(account, { id: c.id, mediaId: m.id, fromId: c?.from?.id, username: c.username || c?.from?.username, text: c.text, createdAt: c.timestamp, hidden: c.hidden })) saved++;
+          for (const r of (Array.isArray(c?.replies?.data) ? c.replies.data : [])) {
+            if (await saveInstagramComment(account, { id: r.id, mediaId: m.id, parentId: c.id, fromId: r?.from?.id, username: r.username || r?.from?.username, text: r.text, createdAt: r.timestamp, hidden: r.hidden })) saved++;
+          }
         }
+        url = instagramNextPage(comments?.paging?.next);
       }
+      await pool.query('UPDATE instagram_media SET comments_synced_count = $1 WHERE media_id = $2', [count, String(m.id)]);
     } catch (error: any) {
       console.error('[instagram] comments sync failed for media:', String(error?.message || error).slice(0, 200));
     }
   }
-  return { saved };
+  return { saved, media: media.length, full };
 }
 function instagramCommentsError(error: any) {
   const text = String(error?.message || error);
@@ -1167,32 +1190,44 @@ class ApiController {
       try { await syncInstagramComments(); } catch (error: any) { syncError = String(error?.message || error); }
     }
     const { rows } = await pool.query(
-      'SELECT comment_id, media_id, parent_id, username, text, is_own, hidden, private_replied_at, created_at FROM instagram_comments ORDER BY created_at DESC LIMIT 2000',
+      'SELECT comment_id, media_id, parent_id, username, text, is_own, hidden, private_replied_at, created_at FROM instagram_comments ORDER BY created_at DESC LIMIT 10000',
     );
     const media = await pool.query('SELECT media_id, caption, media_type, product_type, permalink, thumbnail_url, posted_at, comments_count FROM instagram_media');
     const mediaById = new Map(media.rows.map((m: any) => [m.media_id, m]));
     const repliesOf = new Map<string, any[]>();
     for (const r of rows) if (r.parent_id) (repliesOf.get(r.parent_id) || repliesOf.set(r.parent_id, []).get(r.parent_id)!).push(r);
     const groups = new Map<string, any>();
+    const groupOf = (mediaId: string) => {
+      if (!groups.has(mediaId)) {
+        const m: any = mediaById.get(mediaId) || {};
+        groups.set(mediaId, {
+          mediaId, caption: m.caption || '', mediaType: m.media_type || '', productType: m.product_type || '', permalink: m.permalink || '',
+          postedAt: m.posted_at || null, hasThumbnail: Boolean(m.thumbnail_url), commentsCount: Number(m.comments_count) || 0, unanswered: 0, lastCommentAt: null, comments: [],
+        });
+      }
+      return groups.get(mediaId);
+    };
+    for (const m of media.rows) groupOf(m.media_id);
+    // Only comments from the last 30 days wait for an answer; older unanswered ones are just old.
+    const waitSince = Date.now() - 30 * 24 * 60 * 60 * 1000;
     let unanswered = 0;
     for (const c of rows) {
       if (c.parent_id || c.is_own) continue;
       const replies = (repliesOf.get(c.comment_id) || []).sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
       const answered = Boolean(c.private_replied_at) || replies.some(r => r.is_own);
-      if (!answered && !c.hidden) unanswered++;
-      const m: any = mediaById.get(c.media_id) || {};
-      const group = groups.get(c.media_id) || groups.set(c.media_id, {
-        mediaId: c.media_id, caption: m.caption || '', mediaType: m.media_type || '', productType: m.product_type || '', permalink: m.permalink || '',
-        postedAt: m.posted_at || null, hasThumbnail: Boolean(m.thumbnail_url), unanswered: 0, lastCommentAt: c.created_at, comments: [],
-      }).get(c.media_id);
-      if (!answered && !c.hidden) group.unanswered++;
+      const waiting = !answered && !c.hidden && new Date(c.created_at).getTime() >= waitSince;
+      const group = groupOf(c.media_id);
+      if (waiting) { unanswered++; group.unanswered++; }
+      if (!group.lastCommentAt) group.lastCommentAt = c.created_at;
       group.comments.push({
-        id: c.comment_id, username: c.username || '', text: c.text, createdAt: c.created_at, hidden: c.hidden, answered,
+        id: c.comment_id, username: c.username || '', text: c.text, createdAt: c.created_at, hidden: c.hidden, answered, waiting,
         privateRepliedAt: c.private_replied_at,
         replies: replies.map(r => ({ id: r.comment_id, username: r.username || '', text: r.text, createdAt: r.created_at, own: r.is_own })),
       });
     }
-    const list = [...groups.values()].sort((a, b) => (b.unanswered > 0 ? 1 : 0) - (a.unanswered > 0 ? 1 : 0) || new Date(b.lastCommentAt).getTime() - new Date(a.lastCommentAt).getTime());
+    const time = (v: any) => (v ? new Date(v).getTime() : 0);
+    const list = [...groups.values()].sort((a, b) => (b.unanswered > 0 ? 1 : 0) - (a.unanswered > 0 ? 1 : 0)
+      || (a.unanswered > 0 ? time(b.lastCommentAt) - time(a.lastCommentAt) : time(b.postedAt || b.lastCommentAt) - time(a.postedAt || a.lastCommentAt)));
     return { unanswered, media: list, syncError };
   }
 

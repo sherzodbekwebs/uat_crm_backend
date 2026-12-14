@@ -129,7 +129,7 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
             comments = (await req('/instagram/comments?sync=1')).data;
             assert.equal(comments.syncError, '');
             const reel = comments.media.find((m: any) => m.mediaId === '5001');
-            assert.equal(reel.caption, 'Yangi treyler'); assert.equal(reel.comments.length, 2);
+            assert.equal(reel.caption, 'Yangi treyler'); assert.equal(reel.comments.length, 2); assert.equal(reel.comments.find((c: any) => c.id === '9001').waiting, true);
             assert.equal(reel.comments.find((c: any) => c.id === '9002').answered, true);
             assert.equal(comments.unanswered, 1);
             assert.equal((await req('/instagram/comments/9001/reply', 'POST', { text: 'Direct’ga yozdik' })).status, 201);

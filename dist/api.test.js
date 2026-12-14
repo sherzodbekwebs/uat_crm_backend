@@ -201,6 +201,7 @@ const pg_1 = __importDefault(require("pg"));
             const reel = comments.media.find((m) => m.mediaId === '5001');
             strict_1.default.equal(reel.caption, 'Yangi treyler');
             strict_1.default.equal(reel.comments.length, 2);
+            strict_1.default.equal(reel.comments.find((c) => c.id === '9001').waiting, true);
             strict_1.default.equal(reel.comments.find((c) => c.id === '9002').answered, true);
             strict_1.default.equal(comments.unanswered, 1);
             strict_1.default.equal((await req('/instagram/comments/9001/reply', 'POST', { text: 'Direct’ga yozdik' })).status, 201);

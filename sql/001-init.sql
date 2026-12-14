@@ -110,3 +110,4 @@ CREATE TABLE IF NOT EXISTS instagram_comments (
 );
 CREATE INDEX IF NOT EXISTS instagram_comments_media_idx ON instagram_comments(media_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS instagram_comments_parent_idx ON instagram_comments(parent_id);
+ALTER TABLE instagram_media ADD COLUMN IF NOT EXISTS comments_synced_count INTEGER;
