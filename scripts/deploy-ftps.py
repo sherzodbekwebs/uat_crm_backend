@@ -1,7 +1,7 @@
-"""Upload only runtime files using FTP. Never delete remote files."""
+"""Upload only runtime files over FTPS (FTP_TLS=false for plain FTP). Never delete remote files."""
 import io
 import os
-from ftplib import FTP, error_perm
+from ftplib import FTP, FTP_TLS, error_perm
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -23,9 +23,13 @@ def deploy():
     for file in files:
         if not file.is_file():
             raise SystemExit('Missing runtime file: ' + str(file))
-    with FTP(timeout=60) as ftp:
+    use_tls = os.environ.get('FTP_TLS', 'true').lower() != 'false'
+    with (FTP_TLS(timeout=60) if use_tls else FTP(timeout=60)) as ftp:
         ftp.connect(os.environ['FTP_SERVER'], int(os.environ.get('FTP_PORT') or 21))
         ftp.login(os.environ['FTP_USERNAME'], os.environ['FTP_PASSWORD'])
+        if use_tls:
+            ftp.prot_p()  # encrypt file transfers too, not only the login
+        print('Connected' + (' over TLS' if use_tls else ' (plain FTP)'))
         ftp.cwd(target)
         if target == '/':
             names = {name.rsplit('/', 1)[-1] for name in ftp.nlst()}

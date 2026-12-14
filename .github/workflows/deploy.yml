@@ -50,6 +50,7 @@ jobs:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
           FTP_SERVER_DIR: ${{ vars.FTP_SERVER_DIR }}
           FTP_PORT: ${{ vars.FTP_PORT }}
+          FTP_TLS: ${{ vars.FTP_TLS }}
         run: python3 scripts/deploy-ftps.py
       - name: Verify API
         run: curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 5 --max-time 30 https://crm-api.uzautotrailer.uz/api/health
