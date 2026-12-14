@@ -145,5 +145,34 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         const lost = await req('/leads/' + id, 'PUT', { ...d, status: 'lost', rejectionReason: 'expensive', version: 2 }); assert.equal(lost.status, 200);
         const events = await req('/leads/' + id + '/events'); assert.equal(events.data.length, 3); assert.match(events.data[0].description, /won → lost/);
         assert.equal((await req('/leads')).data[0].status, 'lost');
+
+        // Website form: no login, phone normalized, given to the operator with the fewest open leads.
+        const site = (body: any) => fetch(base + '/public/site-leads', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://uzautotrailer.uz' }, body: JSON.stringify(body) });
+        const siteRes = await site({ name: 'Sayt Mijoz', phone: '90 111 22 33', source: 'callback', product: 'Trall 60 t', page: '/catalog/trall' });
+        assert.equal(siteRes.status, 201);
+        assert.equal(siteRes.headers.get('access-control-allow-origin'), 'https://uzautotrailer.uz');
+        const siteLead = (await req('/leads')).data.find((l: any) => l.source === 'website');
+        assert.ok(siteLead); assert.equal(siteLead.phone, '+998901112233'); assert.equal(siteLead.status, 'new');
+        assert.equal(siteLead.operatorId, staff.data.id); assert.match(siteLead.notes, /Qayta qo‘ng‘iroq so‘rovi[\s\S]*Trall 60 t/);
+        assert.equal((await site({ name: 'Bot', phone: '901112244', website: 'http://spam' })).status, 201);
+        assert.equal((await site({ name: 'Yomon', phone: '12345' })).status, 400);
+        const again = await site({ name: 'Sayt Mijoz', phone: '+998 90 111-22-33', source: 'price', message: 'Narxini yuboring' });
+        assert.equal(again.status, 201); assert.equal((await again.json()).duplicate, true);
+        assert.match((await req('/leads')).data.find((l: any) => l.id === siteLead.id).notes, /Narxini yuboring/);
+        assert.equal((await req('/leads')).data.length, 2);
+        // The CRM's own endpoints stay closed to the website's origin.
+        const preflight = await fetch(base + '/leads', { method: 'OPTIONS', headers: { Origin: 'https://uzautotrailer.uz', 'Access-Control-Request-Method': 'GET' } });
+        assert.equal(preflight.headers.get('access-control-allow-origin'), null);
+
+        // Deleting a user hands their leads to someone else and blocks their login.
+        assert.equal((await req('/admin/users/1', 'DELETE', {})).status, 400);
+        assert.equal((await req('/admin/users/' + staff.data.id, 'DELETE', {})).status, 400);
+        const removed = await req('/admin/users/' + staff.data.id, 'DELETE', { transferTo: 1 });
+        assert.equal(removed.status, 200); assert.equal(removed.data.transferred, 1);
+        assert.equal((await req('/leads')).data.find((l: any) => l.id === siteLead.id).operatorId, 1);
+        assert.equal((await req('/auth/login','POST',{username:'operator2',password:'new-operator-password'})).status, 401);
+        assert.equal((await req('/admin/users')).data.some((u: any) => u.id === staff.data.id), false);
+        assert.equal((await req('/users')).data.some((u: any) => u.id === staff.data.id), false);
+        assert.equal((await req('/leads', 'POST', { ...d, phone: '+998901234500', operatorId: staff.data.id })).status, 400);
     } finally { await app.close(); await pool.end(); }
 });

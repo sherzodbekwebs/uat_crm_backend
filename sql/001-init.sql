@@ -55,3 +55,8 @@ CREATE TABLE IF NOT EXISTS instagram_messages (
  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS instagram_messages_conversation_idx ON instagram_messages(conversation_id, sent_at DESC, id DESC);
+-- Users are soft-deleted so lead history keeps its authors.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+-- Instagram profile picture of the customer, refreshed at most weekly.
+ALTER TABLE instagram_conversations ADD COLUMN IF NOT EXISTS sender_profile_pic TEXT;
+ALTER TABLE instagram_conversations ADD COLUMN IF NOT EXISTS profile_checked_at TIMESTAMPTZ;

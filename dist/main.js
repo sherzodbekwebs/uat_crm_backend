@@ -156,12 +156,26 @@ async function instagramAccount() {
     const result = await database_1.pool.query('SELECT id, ig_user_id, username, access_token_encrypted, token_expires_at, login_type, webhook_subscribed, connected_at FROM instagram_accounts WHERE id = $1', [INSTAGRAM_SINGLETON_ID]);
     return result.rows[0] || null;
 }
-// Webhooks carry only the customer's Instagram-scoped id. Look up the username once and keep it,
-// so the inbox shows @name instead of a number. Failures are retried at most every 30 minutes.
+// Webhooks carry only the customer's Instagram-scoped id. Look up the username and profile
+// picture and keep them: names once, pictures again after a week (their links expire).
+// Failures are retried at most every 30 minutes.
 const instagramUsernameRetryAt = new Map();
+const PROFILE_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+async function lookupInstagramProfile(account, config, token, senderId) {
+    const url = new URL(config.graphBase + '/' + encodeURIComponent(senderId));
+    url.searchParams.set('fields', 'username,profile_pic');
+    const profile = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+    const username = typeof profile?.username === 'string' ? profile.username.trim().slice(0, 100) : '';
+    const pic = typeof profile?.profile_pic === 'string' && isMetaMediaUrl(profile.profile_pic) ? profile.profile_pic.slice(0, 2000) : null;
+    if (!/^[A-Za-z0-9._]{1,100}$/.test(username) && !pic)
+        throw new Error('no username or picture in profile');
+    await database_1.pool.query("UPDATE instagram_conversations SET sender_username = COALESCE(NULLIF($1::text, ''), sender_username), sender_profile_pic = $2::text, profile_checked_at = NOW() WHERE ig_user_id = $3::text AND sender_id = $4::text", [/^[A-Za-z0-9._]{1,100}$/.test(username) ? username : '', pic, account.ig_user_id, senderId]);
+    return { username, pic };
+}
 async function fillInstagramUsernames(rows) {
     const now = Date.now();
-    const missing = [...new Set(rows.filter(row => !row.username && row.senderId).map(row => String(row.senderId)))]
+    const due = (row) => !row.username || !row.profileCheckedAt || now - new Date(row.profileCheckedAt).getTime() > PROFILE_REFRESH_MS;
+    const missing = [...new Set(rows.filter(row => row.senderId && due(row)).map(row => String(row.senderId)))]
         .filter(id => (instagramUsernameRetryAt.get(id) || 0) <= now)
         .slice(0, 10);
     if (!missing.length)
@@ -181,19 +195,12 @@ async function fillInstagramUsernames(rows) {
     const found = {};
     await Promise.all(missing.map(async (senderId) => {
         try {
-            const url = new URL(config.graphBase + '/' + encodeURIComponent(senderId));
-            url.searchParams.set('fields', 'username');
-            const profile = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
-            const username = typeof profile?.username === 'string' ? profile.username.trim().slice(0, 100) : '';
-            if (!/^[A-Za-z0-9._]{1,100}$/.test(username))
-                throw new Error('no username in profile');
-            await database_1.pool.query('UPDATE instagram_conversations SET sender_username = $1 WHERE ig_user_id = $2 AND sender_id = $3', [username, account.ig_user_id, senderId]);
-            found[senderId] = username;
+            found[senderId] = await lookupInstagramProfile(account, config, token, senderId);
             instagramUsernameRetryAt.delete(senderId);
         }
         catch (error) {
             instagramUsernameRetryAt.set(senderId, now + 30 * 60 * 1000);
-            console.error('[instagram] username lookup failed:', String(error?.message || error).slice(0, 200));
+            console.error('[instagram] profile lookup failed:', String(error?.message || error).slice(0, 200));
         }
     }));
     return found;
@@ -521,7 +528,7 @@ let AuthGuard = class AuthGuard {
             throw new common_1.UnauthorizedException('Token ma’lumotlari noto‘g‘ri');
         }
         // DB errors are not authentication errors.
-        const { rows } = await database_1.pool.query('SELECT id, name, role FROM users WHERE id = $1', [claims.sub]);
+        const { rows } = await database_1.pool.query('SELECT id, name, role FROM users WHERE id = $1 AND deleted_at IS NULL', [claims.sub]);
         if (!rows[0]) {
             throw new common_1.UnauthorizedException('Foydalanuvchi topilmadi');
         }
@@ -681,13 +688,52 @@ let ApiController = class ApiController {
     }
     async instagramConversations() {
         const { rows } = await database_1.pool.query('SELECT id, sender_id AS "senderId", sender_username AS username, last_message_text AS "lastMessage", ' +
-            'last_message_at AS "lastMessageAt", last_inbound_at AS "lastInboundAt", unread_count AS "unreadCount" ' +
+            'last_message_at AS "lastMessageAt", last_inbound_at AS "lastInboundAt", unread_count AS "unreadCount", ' +
+            '(sender_profile_pic IS NOT NULL) AS "hasAvatar", profile_checked_at AS "profileCheckedAt" ' +
             'FROM instagram_conversations ORDER BY last_message_at DESC LIMIT 200');
         const found = await fillInstagramUsernames(rows);
-        for (const row of rows)
-            if (!row.username && found[row.senderId])
-                row.username = found[row.senderId];
-        return rows;
+        return rows.map(({ profileCheckedAt, ...row }) => {
+            const fresh = found[row.senderId];
+            return fresh ? { ...row, username: fresh.username || row.username, hasAvatar: Boolean(fresh.pic) || row.hasAvatar } : row;
+        });
+    }
+    // The customer's profile picture, streamed from Meta (their links cannot be embedded and expire).
+    // An expired link is looked up again once.
+    async instagramAvatar(rawId, res) {
+        const id = parse(zod_1.z.coerce.number().int().positive(), rawId);
+        const row = (await database_1.pool.query('SELECT sender_id, sender_profile_pic FROM instagram_conversations WHERE id = $1', [id])).rows[0];
+        if (!row)
+            throw new common_1.NotFoundException('Instagram suhbati topilmadi');
+        const fetchPic = async (url) => {
+            if (!url || !isMetaMediaUrl(url))
+                return null;
+            try {
+                const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+                const type = r.headers.get('content-type') || '';
+                return r.ok && type.startsWith('image/') && isMetaMediaUrl(r.url) ? r : null;
+            }
+            catch {
+                return null;
+            }
+        };
+        let upstream = await fetchPic(row.sender_profile_pic);
+        if (!upstream) {
+            const account = await instagramAccount();
+            if (account && !instagramNeedsReconnect(account)) {
+                try {
+                    const fresh = await lookupInstagramProfile(account, instagramConfig(), await instagramAccessToken(account), row.sender_id);
+                    upstream = await fetchPic(fresh.pic);
+                }
+                catch { /* fall through to 404 */ }
+            }
+        }
+        if (!upstream?.body)
+            throw new common_1.NotFoundException('Profil rasmi yo‘q');
+        res.setHeader('Content-Type', upstream.headers.get('content-type'));
+        res.setHeader('Cache-Control', 'private, max-age=86400');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const { Readable } = require('node:stream');
+        Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
     }
     async instagramMessages(rawId) {
         const id = parse(zod_1.z.coerce.number().int().positive(), rawId);
@@ -858,12 +904,72 @@ let ApiController = class ApiController {
     // LOGIN
     // POST /api/auth/login
     // ----------------------------------------
+    // Leads from the public website (uzautotrailer.uz forms). No login: the site posts here
+    // from the visitor's browser. Guarded by a per-IP rate limit (see start()), a honeypot field,
+    // strict validation and de-duplication: a repeat from the same phone within 24 hours is added
+    // to the existing lead's notes instead of creating a new lead.
+    async siteLead(body) {
+        const data = parse(zod_1.z.object({
+            name: zod_1.z.string().trim().min(2).max(120),
+            phone: zod_1.z.string().trim().max(32),
+            message: zod_1.z.string().trim().max(2000).optional().default(''),
+            source: zod_1.z.string().trim().max(40).optional().default(''),
+            page: zod_1.z.string().trim().max(300).optional().default(''),
+            product: zod_1.z.string().trim().max(250).optional().default(''),
+            website: zod_1.z.string().max(200).optional().default(''), // honeypot: people leave it empty
+        }).passthrough(), body);
+        if (data.website)
+            return { ok: true }; // a bot filled the hidden field; pretend success
+        const digits = data.phone.replace(/\D/g, '');
+        const phone = digits.length === 9 ? '+998' + digits : digits.length === 12 && digits.startsWith('998') ? '+' + digits : '';
+        if (!/^\+998\d{9}$/.test(phone))
+            throw new common_1.BadRequestException('Telefon raqami noto‘g‘ri');
+        const kind = { callback: 'Qayta qo‘ng‘iroq so‘rovi', home_application: 'Bosh sahifadagi ariza', contact: 'Aloqa formasi', price: 'Narx so‘rovi' }[data.source || ''] || 'Saytdan ariza';
+        const note = [`[Sayt] ${kind}`, data.product && `Mahsulot: ${data.product}`, data.message, data.page && `Sahifa: ${data.page}`].filter(Boolean).join('\n').slice(0, 3000);
+        const client = await database_1.pool.connect();
+        try {
+            await client.query('BEGIN');
+            await client.query('SELECT pg_advisory_xact_lock(8241003)');
+            const recent = (await client.query("SELECT id, data FROM leads WHERE data->>'phone' = $1 AND created_at > NOW() - interval '24 hours' ORDER BY created_at DESC LIMIT 1 FOR UPDATE", [phone])).rows[0];
+            if (recent) {
+                const notes = [recent.data.notes, note].filter(Boolean).join('\n\n').slice(0, 5000);
+                await client.query('UPDATE leads SET data = $1, version = version + 1, updated_at = NOW() WHERE id = $2', [{ ...recent.data, notes }, recent.id]);
+                await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [recent.id, recent.data.operatorId, 'Saytdan qayta murojaat']);
+                await client.query('COMMIT');
+                return { ok: true, duplicate: true };
+            }
+            // Give the lead to the active user with the fewest open leads (admins only if no operators).
+            const owner = (await client.query("SELECT u.id, u.role, count(l.id)::int AS open_leads FROM users u " +
+                "LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text AND l.data->>'status' NOT IN ('won','lost') " +
+                "WHERE u.deleted_at IS NULL GROUP BY u.id, u.role ORDER BY (u.role = 'admin'), open_leads, u.id LIMIT 1")).rows[0];
+            if (!owner)
+                throw new common_1.ServiceUnavailableException('CRM foydalanuvchisi yo‘q');
+            const lead = {
+                fullName: data.name, company: '', industry: 'Aniqlanmagan', region: 'Aniqlanmagan', city: 'Aniqlanmagan',
+                customerType: 'individual', products: [{ id: 'site', name: data.product || 'Saytdan so‘rov' }],
+                paymentType: 'undecided', offerSent: 'no', rejectionReason: '', rejectionOther: '',
+                phone, source: 'website', sourceOther: '', operatorId: owner.id, status: 'new', notes: note, followUpAt: null, amount: 0,
+            };
+            const id = (0, node_crypto_1.randomUUID)();
+            await client.query('INSERT INTO leads (id, data, created_by) VALUES ($1, $2, $3)', [id, lead, owner.id]);
+            await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [id, owner.id, 'Lead saytdan keldi']);
+            await client.query('COMMIT');
+            return { ok: true };
+        }
+        catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        }
+        finally {
+            client.release();
+        }
+    }
     async login(body) {
         const data = parse(loginSchema, body);
         const username = data.username.toLowerCase();
         const { rows } = await database_1.pool.query(`SELECT id, name, role, password_hash
        FROM users
-       WHERE username = $1`, [username]);
+       WHERE username = $1 AND deleted_at IS NULL`, [username]);
         const user = rows[0];
         if (!user ||
             !(await (0, bcryptjs_1.compare)(data.password, user.password_hash))) {
@@ -888,7 +994,7 @@ let ApiController = class ApiController {
     async adminUsers(req) {
         if (req.user.role !== 'admin')
             throw new common_1.ForbiddenException('Administrator huquqi talab qilinadi');
-        return (await database_1.pool.query('SELECT id, username, name, role FROM users ORDER BY id')).rows;
+        return (await database_1.pool.query("SELECT u.id, u.username, u.name, u.role, count(l.id)::int AS \"leadCount\" FROM users u LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text WHERE u.deleted_at IS NULL GROUP BY u.id, u.username, u.name, u.role ORDER BY u.id")).rows;
     }
     async createUser(body, req) {
         if (req.user.role !== 'admin')
@@ -924,11 +1030,57 @@ let ApiController = class ApiController {
             const actor = (await client.query('SELECT role FROM users WHERE id=$1', [req.user.id])).rows[0];
             if (actor?.role !== 'admin')
                 throw new common_1.ForbiddenException('Administrator huquqi talab qilinadi');
-            const result = await client.query('UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash) WHERE id=$4 RETURNING id,username,name,role', [data.name, data.role, passwordHash, id]);
+            const result = await client.query('UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash) WHERE id=$4 AND deleted_at IS NULL RETURNING id,username,name,role', [data.name, data.role, passwordHash, id]);
             if (!result.rowCount)
                 throw new common_1.NotFoundException('Foydalanuvchi topilmadi');
             await client.query('COMMIT');
             return result.rows[0];
+        }
+        catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        }
+        finally {
+            client.release();
+        }
+    }
+    // Removes a user: their leads go to another active user, the account can no longer sign in,
+    // and the login name is freed. The row stays (soft delete) so lead history keeps its author.
+    async deleteUser(rawId, body, req) {
+        if (req.user.role !== 'admin')
+            throw new common_1.ForbiddenException('Administrator huquqi talab qilinadi');
+        const id = parse(zod_1.z.coerce.number().int().positive(), rawId);
+        const data = parse(zod_1.z.object({ transferTo: zod_1.z.number().int().positive().optional() }).strict(), body ?? {});
+        if (id === req.user.id)
+            throw new common_1.BadRequestException('O‘zingizni o‘chira olmaysiz');
+        const client = await database_1.pool.connect();
+        try {
+            await client.query('BEGIN');
+            await client.query('SELECT pg_advisory_xact_lock(8241002)');
+            const target = (await client.query('SELECT id, username, name, role FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE', [id])).rows[0];
+            if (!target)
+                throw new common_1.NotFoundException('Foydalanuvchi topilmadi');
+            if (target.role === 'admin') {
+                const admins = await client.query("SELECT count(*)::int AS n FROM users WHERE role = 'admin' AND deleted_at IS NULL AND id <> $1", [id]);
+                if (!admins.rows[0].n)
+                    throw new common_1.BadRequestException('Oxirgi administratorni o‘chirib bo‘lmaydi');
+            }
+            const owned = await client.query("SELECT id, data FROM leads WHERE data->>'operatorId' = $1 FOR UPDATE", [String(id)]);
+            let heir = null;
+            if (owned.rowCount) {
+                if (!data.transferTo || data.transferTo === id)
+                    throw new common_1.BadRequestException('Leadlarni qaysi foydalanuvchiga o‘tkazishni tanlang');
+                heir = (await client.query('SELECT id, name FROM users WHERE id = $1 AND deleted_at IS NULL', [data.transferTo])).rows[0];
+                if (!heir)
+                    throw new common_1.BadRequestException('Leadlar o‘tkaziladigan foydalanuvchi topilmadi');
+                for (const lead of owned.rows) {
+                    await client.query('UPDATE leads SET data = $1, version = version + 1, updated_at = NOW() WHERE id = $2', [{ ...lead.data, operatorId: heir.id }, lead.id]);
+                    await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [lead.id, req.user.id, `Mas’ul operator: ${target.name} → ${heir.name} (foydalanuvchi o‘chirildi)`]);
+                }
+            }
+            await client.query('UPDATE users SET deleted_at = NOW(), username = $1 WHERE id = $2', [`${target.username}#deleted-${id}`, id]);
+            await client.query('COMMIT');
+            return { ok: true, transferred: owned.rowCount || 0, transferTo: heir?.id ?? null };
         }
         catch (error) {
             await client.query('ROLLBACK');
@@ -955,6 +1107,7 @@ let ApiController = class ApiController {
     async users() {
         const { rows } = await database_1.pool.query(`SELECT id, name, role
        FROM users
+       WHERE deleted_at IS NULL
        ORDER BY id`);
         return rows;
     }
@@ -1046,7 +1199,7 @@ let ApiController = class ApiController {
             await client.query('BEGIN');
             transactionStarted = true;
             // Verify operator.
-            const operator = await client.query('SELECT id FROM users WHERE id = $1', [data.operatorId]);
+            const operator = await client.query('SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL', [data.operatorId]);
             if (!operator.rowCount) {
                 throw new common_1.BadRequestException('Operator topilmadi');
             }
@@ -1183,6 +1336,15 @@ __decorate([
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "instagramConversations", null);
 __decorate([
+    (0, common_1.Get)('instagram/conversations/:id/avatar'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramAvatar", null);
+__decorate([
     (0, common_1.Get)('instagram/conversations/:id/messages'),
     (0, common_1.UseGuards)(AuthGuard),
     __param(0, (0, common_1.Param)('id')),
@@ -1235,6 +1397,14 @@ __decorate([
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "instagramWebhookTrace", null);
 __decorate([
+    (0, common_1.Post)('public/site-leads'),
+    (0, common_1.HttpCode)(201),
+    __param(0, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "siteLead", null);
+__decorate([
     (0, common_1.Post)('auth/login'),
     __param(0, (0, common_1.Body)()),
     __metadata("design:type", Function),
@@ -1268,6 +1438,16 @@ __decorate([
     __metadata("design:paramtypes", [String, Object, Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "updateUser", null);
+__decorate([
+    (0, common_1.Delete)('admin/users/:id'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Body)()),
+    __param(2, (0, common_1.Req)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, Object, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "deleteUser", null);
 __decorate([
     (0, common_1.Get)('catalog'),
     (0, common_1.UseGuards)(AuthGuard),
@@ -1384,21 +1564,41 @@ async function start() {
             message: 'Juda ko‘p urinish. 15 daqiqadan keyin qayta urinib ko‘ring.',
         },
     }));
-    // Cross-origin access.
-    app.enableCors({
-        origin: allowedOrigins,
-        methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-        allowedHeaders: [
-            'Content-Type',
-            'Authorization',
-        ],
-        credentials: false,
+    // Website forms: at most 10 submissions per IP per 10 minutes.
+    app.use('/api/public/', (0, express_rate_limit_1.default)({
+        windowMs: 10 * 60 * 1000,
+        limit: 10,
+        standardHeaders: 'draft-7',
+        legacyHeaders: false,
+        message: { statusCode: 429, message: 'Juda ko‘p so‘rov. Birozdan keyin qayta urinib ko‘ring.' },
+    }));
+    // Cross-origin access. The CRM front may call everything; the public website
+    // (SITE_ORIGINS) may only post its forms to /api/public/.
+    const siteOrigins = (process.env.SITE_ORIGINS || 'https://uzautotrailer.uz,https://www.uzautotrailer.uz')
+        .split(',').map(origin => origin.trim().replace(/\/$/, '')).filter(Boolean);
+    app.enableCors((req, callback) => {
+        const isPublic = String(req.originalUrl || req.url || '').startsWith('/api/public/');
+        callback(null, {
+            origin: isPublic ? [...allowedOrigins, ...siteOrigins] : allowedOrigins,
+            methods: isPublic ? ['POST', 'OPTIONS'] : ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+            allowedHeaders: ['Content-Type', 'Authorization'],
+            credentials: false,
+        });
     });
     app.enableShutdownHooks();
     // Verify database before starting.
     try {
         await database_1.pool.query('SELECT 1');
         console.log('PostgreSQL connected successfully');
+        if (process.env.SKIP_MIGRATIONS !== 'true') {
+            try {
+                await (0, database_1.migrate)();
+            }
+            catch (error) {
+                // Keep serving: a failed migration only affects the features that need new columns.
+                console.error('Database migration failed:', String(error?.message || error).slice(0, 300));
+            }
+        }
     }
     catch (error) {
         console.error('PostgreSQL connection failed:', error);

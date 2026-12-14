@@ -4,11 +4,15 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { hash } from 'bcryptjs';
 export const pool = new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DB_SSL==='true'?{rejectUnauthorized:true}:undefined});
+// sql/001-init.sql only uses IF NOT EXISTS, so it is safe to run on every start.
+export async function migrate() {
+ const client=await pool.connect();
+ try { await client.query('BEGIN'); await client.query('SELECT pg_advisory_xact_lock(8241001)'); await client.query(readFileSync(resolve(__dirname,'../sql/001-init.sql'),'utf8')); await client.query('COMMIT'); } catch(e) {await client.query('ROLLBACK');throw e;} finally {client.release();}
+}
 async function run() {
  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
  if(process.argv[2]==='migrate') {
-  const client=await pool.connect();
-  try { await client.query('BEGIN'); await client.query('SELECT pg_advisory_xact_lock(8241001)'); await client.query(readFileSync(resolve(__dirname,'../sql/001-init.sql'),'utf8')); await client.query('COMMIT'); } catch(e) {await client.query('ROLLBACK');throw e;} finally {client.release();}
+  await migrate();
   console.log('Database migration complete');
  } else if(process.argv[2]==='seed') {
   const users=[['admin','Admin','admin','ADMIN_PASSWORD'],['rahima','Rahima','operator','RAHIMA_PASSWORD'],['amirshoh','Amirshoh','operator','AMIRSHOH_PASSWORD']];
