@@ -239,6 +239,7 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal(siteLead.phone, '+998901112233');
         strict_1.default.equal(siteLead.status, 'new');
         strict_1.default.equal(siteLead.operatorId, staff.data.id);
+        strict_1.default.equal(siteLead.customerType, '');
         strict_1.default.match(siteLead.notes, /Qayta qo‘ng‘iroq so‘rovi[\s\S]*Trall 60 t/);
         strict_1.default.equal((await site({ name: 'Bot', phone: '901112244', website: 'http://spam' })).status, 201);
         strict_1.default.equal((await site({ name: 'Yomon', phone: '12345' })).status, 400);

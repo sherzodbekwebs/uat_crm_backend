@@ -946,7 +946,7 @@ let ApiController = class ApiController {
                 throw new common_1.ServiceUnavailableException('CRM foydalanuvchisi yo‘q');
             const lead = {
                 fullName: data.name, company: '', industry: 'Aniqlanmagan', region: 'Aniqlanmagan', city: 'Aniqlanmagan',
-                customerType: 'individual', products: [{ id: 'site', name: data.product || 'Saytdan so‘rov' }],
+                customerType: '', products: [{ id: 'site', name: data.product || 'Saytdan so‘rov' }],
                 paymentType: 'undecided', offerSent: 'no', rejectionReason: '', rejectionOther: '',
                 phone, source: 'website', sourceOther: '', operatorId: owner.id, status: 'new', notes: note, followUpAt: null, amount: 0,
             };

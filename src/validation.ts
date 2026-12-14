@@ -3,7 +3,8 @@ export const statuses=['new','contacted','offer','negotiation','won','lost'] as 
 export const leadSchema=z.object({
  fullName:z.string().trim().min(2).max(120), company:z.string().trim().max(160).default(''),
  industry:z.string().trim().min(1).max(120), region:z.string().trim().min(1).max(100), city:z.string().trim().min(1).max(100),
- customerType:z.enum(['legal','entrepreneur','individual']),
+ // '' = not known yet (website leads); the CRM form makes the operator pick one.
+ customerType:z.enum(['legal','entrepreneur','individual','']),
  products:z.array(z.object({id:z.string().max(100),name:z.string().min(1).max(250)}).strict()).min(1).max(30),
  paymentType:z.enum(['cash','leasing','installment','transfer','undecided']), offerSent:z.enum(['yes','no']),
  rejectionReason:z.enum(['','expensive','unsuitable','price_only','other']).default(''), rejectionOther:z.string().trim().max(1000).default(''),

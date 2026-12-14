@@ -7,7 +7,8 @@ exports.statuses = ['new', 'contacted', 'offer', 'negotiation', 'won', 'lost'];
 exports.leadSchema = zod_1.z.object({
     fullName: zod_1.z.string().trim().min(2).max(120), company: zod_1.z.string().trim().max(160).default(''),
     industry: zod_1.z.string().trim().min(1).max(120), region: zod_1.z.string().trim().min(1).max(100), city: zod_1.z.string().trim().min(1).max(100),
-    customerType: zod_1.z.enum(['legal', 'entrepreneur', 'individual']),
+    // '' = not known yet (website leads); the CRM form makes the operator pick one.
+    customerType: zod_1.z.enum(['legal', 'entrepreneur', 'individual', '']),
     products: zod_1.z.array(zod_1.z.object({ id: zod_1.z.string().max(100), name: zod_1.z.string().min(1).max(250) }).strict()).min(1).max(30),
     paymentType: zod_1.z.enum(['cash', 'leasing', 'installment', 'transfer', 'undecided']), offerSent: zod_1.z.enum(['yes', 'no']),
     rejectionReason: zod_1.z.enum(['', 'expensive', 'unsuitable', 'price_only', 'other']).default(''), rejectionOther: zod_1.z.string().trim().max(1000).default(''),

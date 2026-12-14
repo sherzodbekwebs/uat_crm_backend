@@ -153,7 +153,7 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal(siteRes.headers.get('access-control-allow-origin'), 'https://uzautotrailer.uz');
         const siteLead = (await req('/leads')).data.find((l: any) => l.source === 'website');
         assert.ok(siteLead); assert.equal(siteLead.phone, '+998901112233'); assert.equal(siteLead.status, 'new');
-        assert.equal(siteLead.operatorId, staff.data.id); assert.match(siteLead.notes, /Qayta qo‘ng‘iroq so‘rovi[\s\S]*Trall 60 t/);
+        assert.equal(siteLead.operatorId, staff.data.id); assert.equal(siteLead.customerType, ''); assert.match(siteLead.notes, /Qayta qo‘ng‘iroq so‘rovi[\s\S]*Trall 60 t/);
         assert.equal((await site({ name: 'Bot', phone: '901112244', website: 'http://spam' })).status, 201);
         assert.equal((await site({ name: 'Yomon', phone: '12345' })).status, 400);
         const again = await site({ name: 'Sayt Mijoz', phone: '+998 90 111-22-33', source: 'price', message: 'Narxini yuboring' });
