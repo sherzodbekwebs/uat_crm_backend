@@ -475,6 +475,8 @@ async function persistInstagramCommentChange(entry, change) {
 // Every few hours (and the first time) all posts are walked page by page; in between only the
 // newest page. Comments are fetched only for posts whose comment count changed since last time.
 let instagramCommentsSyncedAt = 0;
+// Fresh CDN links to posts / Reels, kept 30 minutes (Instagram's links live for hours).
+const instagramMediaLinks = new Map();
 let instagramFullSyncAt = 0;
 const IG_FULL_SYNC_MS = 6 * 60 * 60 * 1000;
 function instagramNextPage(next) {
@@ -1180,6 +1182,9 @@ let ApiController = class ApiController {
     // CDN (fast, with seeking). The streamed /content endpoint below is the fallback.
     async instagramMediaLink(rawId) {
         const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const cached = instagramMediaLinks.get(id);
+        if (cached && Date.now() - cached.at < 30 * 60 * 1000)
+            return { url: cached.url, video: cached.video };
         const { rowCount } = await database_1.pool.query('SELECT 1 FROM instagram_media WHERE media_id = $1', [id]);
         if (!rowCount)
             throw new common_1.NotFoundException('Post topilmadi');
@@ -1200,7 +1205,11 @@ let ApiController = class ApiController {
         const link = typeof fresh?.media_url === 'string' ? fresh.media_url : '';
         if (!link || !isMetaMediaUrl(link))
             throw new common_1.NotFoundException('Media topilmadi');
-        return { url: link, video: fresh.media_type === 'VIDEO' };
+        const result = { url: link, video: fresh.media_type === 'VIDEO' };
+        if (instagramMediaLinks.size > 500)
+            instagramMediaLinks.clear();
+        instagramMediaLinks.set(id, { ...result, at: Date.now() });
+        return result;
     }
     // The post / Reel itself (video or picture), streamed through the API so it plays inside the
     // CRM even when instagram.com is rate-limiting the operator's browser. The CDN link is asked
