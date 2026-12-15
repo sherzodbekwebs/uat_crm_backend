@@ -846,8 +846,8 @@ async function recordMissedCall(client: any, call: { id: number; customer_phone:
   const { randomUUID } = require('node:crypto');
   const id = randomUUID();
   const data = {
-    fullName: 'Qo‘ng‘iroq ' + phone, company: '', industry: 'Aniqlanmagan', region: 'Aniqlanmagan', city: 'Aniqlanmagan',
-    customerType: '', products: [{ id: 'call', name: 'Aniqlanmagan' }], paymentType: 'undecided', offerSent: 'no',
+    fullName: 'Qo‘ng‘iroq ' + phone, company: '', industry: '', region: '', city: '',
+    customerType: '', products: [], paymentType: 'undecided', offerSent: 'no',
     rejectionReason: '', rejectionOther: '', phone, source: 'phone', sourceOther: '', operatorId: owner.id, status: 'new',
     notes: `[Telefon] ${when} — ${why} qo‘ng‘iroq`, followUpAt: new Date().toISOString(), amount: 0,
   };
@@ -1681,7 +1681,7 @@ class ApiController {
       const owner = await pickLeadOwner(client);
       if (!owner) throw new ServiceUnavailableException('CRM foydalanuvchisi yo‘q');
       const lead = {
-        fullName: data.name, company: '', industry: 'Aniqlanmagan', region: 'Aniqlanmagan', city: 'Aniqlanmagan',
+        fullName: data.name, company: '', industry: '', region: '', city: '',
         customerType: '', products: [{ id: 'site', name: data.product || 'Saytdan so‘rov' }],
         paymentType: 'undecided', offerSent: 'no', rejectionReason: '', rejectionOther: '',
         phone, source: 'website', sourceOther: '', operatorId: owner.id, status: 'new', notes: note, followUpAt: null, amount: 0,

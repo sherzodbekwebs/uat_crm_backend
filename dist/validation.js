@@ -8,10 +8,11 @@ exports.statuses = ['new', 'contacted', 'offer', 'negotiation', 'won', 'lost'];
 exports.salesStages = ['assigned', 'contacted', 'quote', 'contract', 'payment', 'closed', 'lost'];
 exports.leadSchema = zod_1.z.object({
     fullName: zod_1.z.string().trim().min(2).max(120), company: zod_1.z.string().trim().max(160).default(''),
-    industry: zod_1.z.string().trim().min(1).max(120), region: zod_1.z.string().trim().min(1).max(100), city: zod_1.z.string().trim().min(1).max(100),
+    // Only name, phone, source and the operator are required; the rest is filled in as the talk goes on.
+    industry: zod_1.z.string().trim().max(120).default(''), region: zod_1.z.string().trim().max(100).default(''), city: zod_1.z.string().trim().max(100).default(''),
     // '' = not known yet (website leads); the CRM form makes the operator pick one.
     customerType: zod_1.z.enum(['legal', 'entrepreneur', 'individual', '']),
-    products: zod_1.z.array(zod_1.z.object({ id: zod_1.z.string().max(100), name: zod_1.z.string().min(1).max(250) }).strict()).min(1).max(30),
+    products: zod_1.z.array(zod_1.z.object({ id: zod_1.z.string().max(100), name: zod_1.z.string().min(1).max(250) }).strict()).max(30).default([]),
     paymentType: zod_1.z.enum(['cash', 'leasing', 'installment', 'transfer', 'undecided']), offerSent: zod_1.z.enum(['yes', 'no']),
     rejectionReason: zod_1.z.enum(['', 'expensive', 'unsuitable', 'price_only', 'other']).default(''), rejectionOther: zod_1.z.string().trim().max(1000).default(''),
     phone: zod_1.z.string().transform(s => s.replace(/[\s()-]/g, '')).pipe(zod_1.z.string().regex(/^\+\d{9,15}$/, 'Telefonni +998901234567 shaklida kiriting')),

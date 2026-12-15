@@ -176,7 +176,10 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/auth/login','POST',{username:'operator2',password:'new-operator-password'})).status,201);
         assert.equal((await req('/admin/users')).data.some((u:any)=>'password_hash' in u),false);
         const d = { fullName: 'Test Mijoz', industry: 'Logistika', region: 'Toshkent shahri', city: 'Yashnobod', customerType: 'legal', products: [{ id: 'uat-1', name: 'JAC X200' }], paymentType: 'leasing', offerSent: 'no', phone: '+998901234567', source: 'phone', operatorId: 1 };
-        assert.equal((await req('/leads', 'POST', { ...d, products: [] })).status, 400);
+        assert.equal((await req('/leads', 'POST', { ...d, fullName: '' })).status, 400);
+        const minimal = await req('/leads', 'POST', { fullName: 'Faqat Ism', phone: '+998901239999', source: 'phone', operatorId: 1, customerType: '', paymentType: 'undecided', offerSent: 'no' });
+        assert.equal(minimal.status, 201, JSON.stringify(minimal.data)); assert.deepEqual(minimal.data.products, []); assert.equal(minimal.data.region, '');
+        token = adminToken; assert.equal((await req('/leads/' + minimal.data.id, 'DELETE')).status, 200);
         assert.equal((await req('/leads', 'POST', { ...d, operatorId: 999 })).status, 400);
         const created = await req('/leads', 'POST', d); assert.equal(created.status, 201); const id = created.data.id; assert.equal(created.data.version, 1);
         assert.equal((await req('/leads')).data.length, 1);
