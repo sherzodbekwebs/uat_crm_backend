@@ -230,6 +230,20 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/leads')).data.some((l: any) => l.id === doomed.data.id), false);
         assert.equal(op3.status, 201);
 
+        // Own profile: read it, rename, change the password only with the current one.
+        token = (await req('/auth/login','POST',{username:'operator3',password:'operator-three-password'})).data.token;
+        assert.equal((await req('/me')).data.username, 'operator3');
+        assert.equal((await req('/me', 'PUT', { name: 'Operator Uch' })).data.name, 'Operator Uch');
+        assert.equal((await req('/me', 'PUT', { newPassword: 'brand-new-password-1' })).status, 400);
+        assert.equal((await req('/me', 'PUT', { currentPassword: 'wrong-password', newPassword: 'brand-new-password-1' })).status, 400);
+        assert.equal((await req('/me', 'PUT', { currentPassword: 'operator-three-password', newPassword: 'short' })).status, 400);
+        assert.equal((await req('/me', 'PUT', { role: 'admin' })).status, 400);
+        assert.equal((await req('/me', 'PUT', { currentPassword: 'operator-three-password', newPassword: 'brand-new-password-1' })).status, 200);
+        assert.equal((await req('/auth/login','POST',{username:'operator3',password:'operator-three-password'})).status, 401);
+        const relog = await req('/auth/login','POST',{username:'operator3',password:'brand-new-password-1'}); assert.equal(relog.status, 201); assert.equal(relog.data.user.name, 'Operator Uch');
+        await req('/me', 'PUT', { currentPassword: 'brand-new-password-1', newPassword: 'operator-three-password' });
+        token = adminToken;
+
         // Sales department: the call centre hands a lead to a sales manager, who sees only their own leads.
         const sales1 = await req('/admin/users','POST',{username:'sales1',name:'Sotuv Bir',role:'sales',password:'sales-one-password'}); assert.equal(sales1.status, 201);
         const sales2 = await req('/admin/users','POST',{username:'sales2',name:'Sotuv Ikki',role:'sales',password:'sales-two-password'}); assert.equal(sales2.status, 201);

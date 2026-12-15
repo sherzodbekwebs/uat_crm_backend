@@ -676,7 +676,7 @@ AuthGuard = __decorate([
     __param(0, (0, common_1.Inject)(jwt_1.JwtService)),
     __metadata("design:paramtypes", [jwt_1.JwtService])
 ], AuthGuard);
-const SALES_ALLOWED = /^\/api\/(leads(\/.*)?|users|products|catalog|pbx\/me)$/;
+const SALES_ALLOWED = /^\/api\/(leads(\/.*)?|users|products|catalog|pbx\/me|me)$/;
 // A sales manager may only see and change leads whose salesManagerId is their own id.
 function salesOwns(user, data) {
     return user.role !== 'sales' || Number(data?.salesManagerId) === Number(user.id);
@@ -1590,6 +1590,7 @@ let ApiController = class ApiController {
                 id: user.id,
                 name: user.name,
                 role: user.role,
+                username: user.username,
             },
         };
     }
@@ -1728,6 +1729,37 @@ let ApiController = class ApiController {
         catch {
             throw new common_1.ServiceUnavailableException('Katalogni yuklab bo‘lmadi');
         }
+    }
+    // The signed-in user's own profile: read it, change the name, change the password (needs the current one).
+    async me(req) {
+        const { rows } = await database_1.pool.query('SELECT id, username, name, role, sip_extension AS "sipExtension" FROM users WHERE id = $1 AND deleted_at IS NULL', [req.user.id]);
+        if (!rows[0])
+            throw new common_1.NotFoundException('Foydalanuvchi topilmadi');
+        return rows[0];
+    }
+    async updateMe(body, req) {
+        const password = zod_1.z.string().min(12, 'Yangi parol kamida 12 belgidan iborat bo‘lsin').max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Parol juda uzun');
+        const data = parse(zod_1.z.object({
+            name: zod_1.z.string().trim().min(2, 'Ism kamida 2 harf bo‘lsin').max(120).optional(),
+            currentPassword: zod_1.z.string().max(200).optional(),
+            newPassword: password.optional(),
+        }).strict(), body);
+        if (data.name === undefined && data.newPassword === undefined)
+            throw new common_1.BadRequestException('O‘zgartirish yo‘q');
+        let passwordHash = null;
+        if (data.newPassword !== undefined) {
+            const row = (await database_1.pool.query('SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL', [req.user.id])).rows[0];
+            if (!row || !data.currentPassword || !(await (0, bcryptjs_1.compare)(data.currentPassword, row.password_hash)))
+                throw new common_1.BadRequestException('Joriy parol noto‘g‘ri');
+            if (data.currentPassword === data.newPassword)
+                throw new common_1.BadRequestException('Yangi parol eskisidan farq qilsin');
+            passwordHash = await (0, bcryptjs_1.hash)(data.newPassword, 12);
+        }
+        const { rows } = await database_1.pool.query('UPDATE users SET name = COALESCE($1, name), password_hash = COALESCE($2, password_hash) WHERE id = $3 AND deleted_at IS NULL RETURNING id, username, name, role, sip_extension AS "sipExtension"', [data.name ?? null, passwordHash, req.user.id]);
+        if (!rows[0])
+            throw new common_1.NotFoundException('Foydalanuvchi topilmadi');
+        console.log('[users] profile updated', JSON.stringify({ id: req.user.id, name: data.name !== undefined, password: passwordHash !== null, at: new Date().toISOString() }));
+        return rows[0];
     }
     async users() {
         const { rows } = await database_1.pool.query(`SELECT id, name, role
@@ -2282,6 +2314,23 @@ __decorate([
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "catalog", null);
 __decorate([
+    (0, common_1.Get)('me'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Req)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "me", null);
+__decorate([
+    (0, common_1.Put)('me'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Body)()),
+    __param(1, (0, common_1.Req)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "updateMe", null);
+__decorate([
     (0, common_1.Get)('users'),
     (0, common_1.UseGuards)(AuthGuard),
     __metadata("design:type", Function),
@@ -2368,6 +2417,10 @@ AppModule = __decorate([
 // ========================================
 // 8. START APPLICATION
 // ========================================
+const meLimiter = (0, express_rate_limit_1.default)({
+    windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false,
+    message: { statusCode: 429, message: 'Juda ko‘p urinish. 15 daqiqadan keyin qayta urinib ko‘ring.' },
+});
 async function start() {
     const app = await core_1.NestFactory.create(AppModule, {
         rawBody: true,
@@ -2401,6 +2454,8 @@ async function start() {
             message: 'Juda ko‘p urinish. 15 daqiqadan keyin qayta urinib ko‘ring.',
         },
     }));
+    // Profile changes check the current password: limit guessing.
+    app.use('/api/me', (req, res, next) => req.method === 'PUT' ? meLimiter(req, res, next) : next());
     // Website forms: at most 10 submissions per IP per 10 minutes.
     app.use('/api/public/', (0, express_rate_limit_1.default)({
         windowMs: 10 * 60 * 1000,

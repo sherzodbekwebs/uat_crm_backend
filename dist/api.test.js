@@ -333,6 +333,21 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 404);
         strict_1.default.equal((await req('/leads')).data.some((l) => l.id === doomed.data.id), false);
         strict_1.default.equal(op3.status, 201);
+        // Own profile: read it, rename, change the password only with the current one.
+        token = (await req('/auth/login', 'POST', { username: 'operator3', password: 'operator-three-password' })).data.token;
+        strict_1.default.equal((await req('/me')).data.username, 'operator3');
+        strict_1.default.equal((await req('/me', 'PUT', { name: 'Operator Uch' })).data.name, 'Operator Uch');
+        strict_1.default.equal((await req('/me', 'PUT', { newPassword: 'brand-new-password-1' })).status, 400);
+        strict_1.default.equal((await req('/me', 'PUT', { currentPassword: 'wrong-password', newPassword: 'brand-new-password-1' })).status, 400);
+        strict_1.default.equal((await req('/me', 'PUT', { currentPassword: 'operator-three-password', newPassword: 'short' })).status, 400);
+        strict_1.default.equal((await req('/me', 'PUT', { role: 'admin' })).status, 400);
+        strict_1.default.equal((await req('/me', 'PUT', { currentPassword: 'operator-three-password', newPassword: 'brand-new-password-1' })).status, 200);
+        strict_1.default.equal((await req('/auth/login', 'POST', { username: 'operator3', password: 'operator-three-password' })).status, 401);
+        const relog = await req('/auth/login', 'POST', { username: 'operator3', password: 'brand-new-password-1' });
+        strict_1.default.equal(relog.status, 201);
+        strict_1.default.equal(relog.data.user.name, 'Operator Uch');
+        await req('/me', 'PUT', { currentPassword: 'brand-new-password-1', newPassword: 'operator-three-password' });
+        token = adminToken;
         // Sales department: the call centre hands a lead to a sales manager, who sees only their own leads.
         const sales1 = await req('/admin/users', 'POST', { username: 'sales1', name: 'Sotuv Bir', role: 'sales', password: 'sales-one-password' });
         strict_1.default.equal(sales1.status, 201);
