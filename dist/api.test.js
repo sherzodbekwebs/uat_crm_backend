@@ -220,6 +220,9 @@ const pg_1 = __importDefault(require("pg"));
             strict_1.default.equal(video.headers.get('content-type'), 'video/mp4');
             strict_1.default.equal((await video.arrayBuffer()).byteLength, 8);
             strict_1.default.equal((await fetch(base + '/instagram/media/5001/content')).status, 401);
+            const link = (await req('/instagram/media/5001/link')).data;
+            strict_1.default.equal(link.url, 'https://scontent.cdninstagram.com/v.mp4');
+            strict_1.default.equal(link.video, true);
         }
         finally {
             globalThis.fetch = realFetch;

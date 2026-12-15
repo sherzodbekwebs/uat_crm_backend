@@ -1304,6 +1304,31 @@ class ApiController {
     return { ok: true };
   }
 
+  // A fresh Instagram CDN link to the post / Reel, so the browser can play it straight from the
+  // CDN (fast, with seeking). The streamed /content endpoint below is the fallback.
+  @Get('instagram/media/:id/link')
+  @UseGuards(AuthGuard)
+  async instagramMediaLink(@Param('id') rawId: string) {
+    const id = parse(z.string().regex(/^\d{1,40}$/), rawId);
+    const { rowCount } = await pool.query('SELECT 1 FROM instagram_media WHERE media_id = $1', [id]);
+    if (!rowCount) throw new NotFoundException('Post topilmadi');
+    const account = await instagramAccount();
+    if (!account) throw new ServiceUnavailableException('Instagram akkaunti ulanmagan');
+    const config = instagramConfig();
+    const token = await instagramAccessToken(account);
+    let fresh: any;
+    try {
+      const url = new URL(config.graphBase + '/' + encodeURIComponent(id));
+      url.searchParams.set('fields', 'media_type,media_url');
+      fresh = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+    } catch (error: any) {
+      throw new ServiceUnavailableException(instagramCommentsError(error));
+    }
+    const link = typeof fresh?.media_url === 'string' ? fresh.media_url : '';
+    if (!link || !isMetaMediaUrl(link)) throw new NotFoundException('Media topilmadi');
+    return { url: link, video: fresh.media_type === 'VIDEO' };
+  }
+
   // The post / Reel itself (video or picture), streamed through the API so it plays inside the
   // CRM even when instagram.com is rate-limiting the operator's browser. The CDN link is asked
   // for fresh each time (they expire).

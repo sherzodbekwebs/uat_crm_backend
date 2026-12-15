@@ -1176,6 +1176,32 @@ let ApiController = class ApiController {
         await database_1.pool.query('UPDATE instagram_comments SET hidden = $1 WHERE comment_id = $2', [data.hidden, id]);
         return { ok: true };
     }
+    // A fresh Instagram CDN link to the post / Reel, so the browser can play it straight from the
+    // CDN (fast, with seeking). The streamed /content endpoint below is the fallback.
+    async instagramMediaLink(rawId) {
+        const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const { rowCount } = await database_1.pool.query('SELECT 1 FROM instagram_media WHERE media_id = $1', [id]);
+        if (!rowCount)
+            throw new common_1.NotFoundException('Post topilmadi');
+        const account = await instagramAccount();
+        if (!account)
+            throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
+        const config = instagramConfig();
+        const token = await instagramAccessToken(account);
+        let fresh;
+        try {
+            const url = new URL(config.graphBase + '/' + encodeURIComponent(id));
+            url.searchParams.set('fields', 'media_type,media_url');
+            fresh = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+        }
+        catch (error) {
+            throw new common_1.ServiceUnavailableException(instagramCommentsError(error));
+        }
+        const link = typeof fresh?.media_url === 'string' ? fresh.media_url : '';
+        if (!link || !isMetaMediaUrl(link))
+            throw new common_1.NotFoundException('Media topilmadi');
+        return { url: link, video: fresh.media_type === 'VIDEO' };
+    }
     // The post / Reel itself (video or picture), streamed through the API so it plays inside the
     // CRM even when instagram.com is rate-limiting the operator's browser. The CDN link is asked
     // for fresh each time (they expire).
@@ -1980,6 +2006,14 @@ __decorate([
     __metadata("design:paramtypes", [String, Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "instagramCommentHide", null);
+__decorate([
+    (0, common_1.Get)('instagram/media/:id/link'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramMediaLink", null);
 __decorate([
     (0, common_1.Get)('instagram/media/:id/content'),
     (0, common_1.UseGuards)(AuthGuard),

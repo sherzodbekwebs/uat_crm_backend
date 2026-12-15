@@ -145,6 +145,7 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
             const video = await fetch(base + '/instagram/media/5001/content', { headers: { Authorization: 'Bearer ' + token } });
             assert.equal(video.status, 200); assert.equal(video.headers.get('content-type'), 'video/mp4'); assert.equal((await video.arrayBuffer()).byteLength, 8);
             assert.equal((await fetch(base + '/instagram/media/5001/content')).status, 401);
+            const link = (await req('/instagram/media/5001/link')).data; assert.equal(link.url, 'https://scontent.cdninstagram.com/v.mp4'); assert.equal(link.video, true);
         } finally { globalThis.fetch = realFetch; }
         process.env.INSTAGRAM_LOGIN_MODE = 'unified';
         const switched = (await req('/instagram/status')).data;
