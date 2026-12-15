@@ -1176,6 +1176,54 @@ let ApiController = class ApiController {
         await database_1.pool.query('UPDATE instagram_comments SET hidden = $1 WHERE comment_id = $2', [data.hidden, id]);
         return { ok: true };
     }
+    // The post / Reel itself (video or picture), streamed through the API so it plays inside the
+    // CRM even when instagram.com is rate-limiting the operator's browser. The CDN link is asked
+    // for fresh each time (they expire).
+    async instagramMediaContent(rawId, res) {
+        const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
+        const { rowCount } = await database_1.pool.query('SELECT 1 FROM instagram_media WHERE media_id = $1', [id]);
+        if (!rowCount)
+            throw new common_1.NotFoundException('Post topilmadi');
+        const account = await instagramAccount();
+        if (!account)
+            throw new common_1.ServiceUnavailableException('Instagram akkaunti ulanmagan');
+        const config = instagramConfig();
+        const token = await instagramAccessToken(account);
+        let link = '';
+        try {
+            const url = new URL(config.graphBase + '/' + encodeURIComponent(id));
+            url.searchParams.set('fields', 'media_type,media_url');
+            const fresh = await instagramFetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+            link = typeof fresh.media_url === 'string' ? fresh.media_url : '';
+        }
+        catch (error) {
+            throw new common_1.ServiceUnavailableException(instagramCommentsError(error));
+        }
+        if (!link || !isMetaMediaUrl(link))
+            throw new common_1.NotFoundException('Media topilmadi');
+        let upstream;
+        try {
+            upstream = await fetch(link, { signal: AbortSignal.timeout(60000), headers: { 'User-Agent': 'Mozilla/5.0 (UzAuto CRM media)' } });
+        }
+        catch {
+            throw new common_1.ServiceUnavailableException('Media Instagram serveridan yuklanmadi');
+        }
+        const size = Number(upstream.headers.get('content-length') || 0);
+        const type = upstream.headers.get('content-type') || '';
+        if (!upstream.ok || !upstream.body || !isMetaMediaUrl(upstream.url || link))
+            throw new common_1.HttpException('Media muddati tugagan yoki o‘chirilgan', 410);
+        if (size > INSTAGRAM_MEDIA_MAX_BYTES)
+            throw new common_1.HttpException('Media juda katta', 413);
+        if (!/^(image|video)\//.test(type))
+            throw new common_1.HttpException('Bu turdagi media ko‘rsatilmaydi', 415);
+        res.setHeader('Content-Type', type);
+        if (size)
+            res.setHeader('Content-Length', String(size));
+        res.setHeader('Cache-Control', 'private, max-age=600');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const { Readable } = require('node:stream');
+        Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
+    }
     // Post / Reel cover, streamed through the API (Instagram CDN links expire; refreshed on failure).
     async instagramMediaThumbnail(rawId, res) {
         const id = parse(zod_1.z.string().regex(/^\d{1,40}$/), rawId);
@@ -1932,6 +1980,15 @@ __decorate([
     __metadata("design:paramtypes", [String, Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "instagramCommentHide", null);
+__decorate([
+    (0, common_1.Get)('instagram/media/:id/content'),
+    (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:returntype", Promise)
+], ApiController.prototype, "instagramMediaContent", null);
 __decorate([
     (0, common_1.Get)('instagram/media/:id/thumbnail'),
     (0, common_1.UseGuards)(AuthGuard),

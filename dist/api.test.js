@@ -184,15 +184,18 @@ const pg_1 = __importDefault(require("pg"));
         const igCalls = [];
         globalThis.fetch = (async (input, init) => {
             const url = String(input);
+            if (url.startsWith('https://scontent.cdninstagram.com/'))
+                return new Response(new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]), { status: 200, headers: { 'Content-Type': 'video/mp4' } });
             if (!url.startsWith('https://graph.instagram.com/'))
                 return realFetch(input, init);
             igCalls.push({ url, body: String(init?.body || '') });
             const path = new URL(url).pathname;
             const body = path.endsWith('/777/media') ? { data: [{ id: '5001', caption: 'Yangi treyler', media_type: 'VIDEO', media_product_type: 'REELS', thumbnail_url: 'https://scontent.cdninstagram.com/t.jpg', permalink: 'https://www.instagram.com/reel/abc/', timestamp: new Date().toISOString(), comments_count: 2 }] }
                 : path.endsWith('/5001/comments') ? { data: [{ id: '9002', text: 'Lizing bormi?', username: 'mijoz_vali', from: { id: '4343', username: 'mijoz_vali' }, timestamp: new Date().toISOString(), replies: { data: [{ id: '9003', text: 'Ha, bor', username: 'uzautotrailer_official', from: { id: '777' }, timestamp: new Date().toISOString() }] } }] }
-                    : path.endsWith('/replies') ? { id: '9004' }
-                        : path.endsWith('/777/messages') ? { recipient_id: '4242', message_id: 'mm1' }
-                            : { success: true };
+                    : path.endsWith('/5001') ? { media_type: 'VIDEO', media_url: 'https://scontent.cdninstagram.com/v.mp4' }
+                        : path.endsWith('/replies') ? { id: '9004' }
+                            : path.endsWith('/777/messages') ? { recipient_id: '4242', message_id: 'mm1' }
+                                : { success: true };
             return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
         });
         try {
@@ -212,6 +215,11 @@ const pg_1 = __importDefault(require("pg"));
             strict_1.default.equal((await req('/instagram/comments/9001/private-reply', 'POST', { text: 'yana' })).status, 409);
             strict_1.default.equal((await req('/instagram/comments/9002/hide', 'POST', { hidden: true })).status, 201);
             strict_1.default.ok(igCalls.some(c => c.url.includes('/9002?hide=true')));
+            const video = await fetch(base + '/instagram/media/5001/content', { headers: { Authorization: 'Bearer ' + token } });
+            strict_1.default.equal(video.status, 200);
+            strict_1.default.equal(video.headers.get('content-type'), 'video/mp4');
+            strict_1.default.equal((await video.arrayBuffer()).byteLength, 8);
+            strict_1.default.equal((await fetch(base + '/instagram/media/5001/content')).status, 401);
         }
         finally {
             globalThis.fetch = realFetch;
