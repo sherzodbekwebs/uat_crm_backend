@@ -1,9 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.leadSchema = exports.statuses = void 0;
+exports.leadSchema = exports.salesStages = exports.statuses = void 0;
 exports.normalizeProducts = normalizeProducts;
 const zod_1 = require("zod");
 exports.statuses = ['new', 'contacted', 'offer', 'negotiation', 'won', 'lost'];
+// Sales department funnel, for leads handed over to a sales manager.
+exports.salesStages = ['assigned', 'contacted', 'quote', 'contract', 'payment', 'closed', 'lost'];
 exports.leadSchema = zod_1.z.object({
     fullName: zod_1.z.string().trim().min(2).max(120), company: zod_1.z.string().trim().max(160).default(''),
     industry: zod_1.z.string().trim().min(1).max(120), region: zod_1.z.string().trim().min(1).max(100), city: zod_1.z.string().trim().min(1).max(100),
@@ -16,7 +18,10 @@ exports.leadSchema = zod_1.z.object({
     source: zod_1.z.enum(['website', 'instagram', 'phone', 'telegram', 'visit', 'referral', 'other']), sourceOther: zod_1.z.string().trim().max(200).default(''),
     operatorId: zod_1.z.number().int().positive(), status: zod_1.z.enum(exports.statuses).default('new'),
     notes: zod_1.z.string().trim().max(5000).default(''), followUpAt: zod_1.z.string().datetime({ offset: true }).nullable().default(null),
-    amount: zod_1.z.number().min(0).max(1e15).default(0)
+    amount: zod_1.z.number().min(0).max(1e15).default(0),
+    // Sales handover. Optional: when left out on an update the stored values are kept.
+    salesManagerId: zod_1.z.number().int().positive().nullable().optional(), salesStage: zod_1.z.enum(exports.salesStages).nullable().optional(),
+    salesLostReason: zod_1.z.string().trim().max(1000).optional(), handedOffAt: zod_1.z.string().datetime({ offset: true }).nullable().optional(), handedOffBy: zod_1.z.number().int().positive().nullable().optional()
 }).strict().superRefine((v, c) => {
     if (v.status === 'lost' && !v.rejectionReason)
         c.addIssue({ code: 'custom', path: ['rejectionReason'], message: 'Rad etish sababini tanlang' });

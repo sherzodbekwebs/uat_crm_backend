@@ -1,5 +1,7 @@
 import {z} from 'zod';
 export const statuses=['new','contacted','offer','negotiation','won','lost'] as const;
+// Sales department funnel, for leads handed over to a sales manager.
+export const salesStages=['assigned','contacted','quote','contract','payment','closed','lost'] as const;
 export const leadSchema=z.object({
  fullName:z.string().trim().min(2).max(120), company:z.string().trim().max(160).default(''),
  industry:z.string().trim().min(1).max(120), region:z.string().trim().min(1).max(100), city:z.string().trim().min(1).max(100),
@@ -12,7 +14,10 @@ export const leadSchema=z.object({
  source:z.enum(['website','instagram','phone','telegram','visit','referral','other']), sourceOther:z.string().trim().max(200).default(''),
  operatorId:z.number().int().positive(), status:z.enum(statuses).default('new'),
  notes:z.string().trim().max(5000).default(''), followUpAt:z.string().datetime({offset:true}).nullable().default(null),
- amount:z.number().min(0).max(1e15).default(0)
+ amount:z.number().min(0).max(1e15).default(0),
+ // Sales handover. Optional: when left out on an update the stored values are kept.
+ salesManagerId:z.number().int().positive().nullable().optional(), salesStage:z.enum(salesStages).nullable().optional(),
+ salesLostReason:z.string().trim().max(1000).optional(), handedOffAt:z.string().datetime({offset:true}).nullable().optional(), handedOffBy:z.number().int().positive().nullable().optional()
 }).strict().superRefine((v,c)=>{
  if(v.status==='lost'&&!v.rejectionReason)c.addIssue({code:'custom',path:['rejectionReason'],message:'Rad etish sababini tanlang'});
  if(v.rejectionReason==='other'&&!v.rejectionOther)c.addIssue({code:'custom',path:['rejectionOther'],message:'Boshqa sababni yozing'});

@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS users (
  id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
- password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','operator'))
+ password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','operator','sales'))
 );
 CREATE TABLE IF NOT EXISTS leads (
  id UUID PRIMARY KEY, data JSONB NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),
@@ -111,3 +111,8 @@ CREATE TABLE IF NOT EXISTS instagram_comments (
 CREATE INDEX IF NOT EXISTS instagram_comments_media_idx ON instagram_comments(media_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS instagram_comments_parent_idx ON instagram_comments(parent_id);
 ALTER TABLE instagram_media ADD COLUMN IF NOT EXISTS comments_synced_count INTEGER;
+
+-- Sales managers ('sales') receive leads handed over by the call centre and see only those.
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('admin','operator','sales'));
+CREATE INDEX IF NOT EXISTS leads_sales_manager_idx ON leads((data->>'salesManagerId'));

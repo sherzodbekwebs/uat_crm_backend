@@ -661,6 +661,13 @@ let AuthGuard = class AuthGuard {
             throw new common_1.UnauthorizedException('Foydalanuvchi topilmadi');
         }
         req.user = rows[0];
+        // Sales managers only work with the leads handed to them: everything else (Instagram,
+        // calls, admin, statistics data of others) is closed to them.
+        if (rows[0].role === 'sales') {
+            const path = String(req.originalUrl || req.url || '').split('?')[0];
+            if (!SALES_ALLOWED.test(path))
+                throw new common_1.ForbiddenException('Bu bo‘lim sotuv menejeri uchun yopiq');
+        }
         return true;
     }
 };
@@ -669,6 +676,15 @@ AuthGuard = __decorate([
     __param(0, (0, common_1.Inject)(jwt_1.JwtService)),
     __metadata("design:paramtypes", [jwt_1.JwtService])
 ], AuthGuard);
+const SALES_ALLOWED = /^\/api\/(leads(\/.*)?|users|products|catalog|pbx\/me)$/;
+// A sales manager may only see and change leads whose salesManagerId is their own id.
+function salesOwns(user, data) {
+    return user.role !== 'sales' || Number(data?.salesManagerId) === Number(user.id);
+}
+const SALES_STAGE_LABELS = {
+    assigned: 'Yo‘naltirildi', contacted: 'Bog‘lanildi', quote: 'Hisob / taklif', contract: 'Shartnoma',
+    payment: 'To‘lov', closed: 'Yopildi', lost: 'Rad etildi',
+};
 // ========================================
 // 5. RESPONSE MAPPER
 // ========================================
@@ -1592,7 +1608,7 @@ let ApiController = class ApiController {
         const data = parse(zod_1.z.object({
             username: zod_1.z.string().trim().toLowerCase().regex(/^[a-z0-9._-]{3,60}$/),
             name: zod_1.z.string().trim().min(2).max(120),
-            role: zod_1.z.enum(['admin', 'operator']),
+            role: zod_1.z.enum(['admin', 'operator', 'sales']),
             password: zod_1.z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes'),
         }).strict(), body);
         const passwordHash = await (0, bcryptjs_1.hash)(data.password, 12);
@@ -1609,7 +1625,7 @@ let ApiController = class ApiController {
         if (req.user.role !== 'admin')
             throw new common_1.ForbiddenException('Administrator huquqi talab qilinadi');
         const id = parse(zod_1.z.coerce.number().int().positive(), rawId);
-        const data = parse(zod_1.z.object({ name: zod_1.z.string().trim().min(2).max(120), role: zod_1.z.enum(['admin', 'operator']), password: zod_1.z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes').optional(), sipExtension: zod_1.z.string().trim().regex(/^\d{3,5}$/, 'Ichki raqam 3–5 ta raqamdan iborat bo‘lsin').nullable().optional().or(zod_1.z.literal('').transform(() => null)) }).strict(), body);
+        const data = parse(zod_1.z.object({ name: zod_1.z.string().trim().min(2).max(120), role: zod_1.z.enum(['admin', 'operator', 'sales']), password: zod_1.z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes').optional(), sipExtension: zod_1.z.string().trim().regex(/^\d{3,5}$/, 'Ichki raqam 3–5 ta raqamdan iborat bo‘lsin').nullable().optional().or(zod_1.z.literal('').transform(() => null)) }).strict(), body);
         if (id === req.user.id && data.role !== 'admin')
             throw new common_1.BadRequestException('O‘z administrator huquqingizni olib tashlay olmaysiz');
         const passwordHash = data.password ? await (0, bcryptjs_1.hash)(data.password, 12) : null;
@@ -1661,11 +1677,25 @@ let ApiController = class ApiController {
                     throw new common_1.BadRequestException('Oxirgi administratorni o‘chirib bo‘lmaydi');
             }
             const owned = await client.query("SELECT id, data FROM leads WHERE data->>'operatorId' = $1 FOR UPDATE", [String(id)]);
+            const salesOwned = await client.query("SELECT id, data FROM leads WHERE data->>'salesManagerId' = $1 FOR UPDATE", [String(id)]);
             let heir = null;
-            if (owned.rowCount) {
+            if (owned.rowCount || salesOwned.rowCount) {
                 if (!data.transferTo || data.transferTo === id)
                     throw new common_1.BadRequestException('Leadlarni qaysi foydalanuvchiga o‘tkazishni tanlang');
-                heir = (await client.query('SELECT id, name FROM users WHERE id = $1 AND deleted_at IS NULL', [data.transferTo])).rows[0];
+                heir = (await client.query('SELECT id, name, role FROM users WHERE id = $1 AND deleted_at IS NULL', [data.transferTo])).rows[0];
+                if (!heir)
+                    throw new common_1.BadRequestException('Leadlar o‘tkaziladigan foydalanuvchi topilmadi');
+                // A sales manager's leads go to the chosen sales manager, or back to the call centre.
+                for (const lead of salesOwned.rows) {
+                    const toSales = heir.role === 'sales';
+                    const next = toSales ? { ...lead.data, salesManagerId: heir.id } : { ...lead.data, salesManagerId: null, salesStage: null, handedOffAt: null, handedOffBy: null, salesLostReason: '' };
+                    await client.query('UPDATE leads SET data = $1, version = version + 1, updated_at = NOW() WHERE id = $2', [next, lead.id]);
+                    await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [lead.id, req.user.id, toSales ? `Sotuv menejeri: ${target.name} → ${heir.name} (foydalanuvchi o‘chirildi)` : `Sotuv bo‘limidan qaytarildi (${target.name} o‘chirildi)`]);
+                }
+            }
+            if (owned.rowCount) {
+                // re-read: a lead can be both theirs as operator and as sales manager
+                owned.rows = (await client.query("SELECT id, data FROM leads WHERE data->>'operatorId' = $1", [String(id)])).rows;
                 if (!heir)
                     throw new common_1.BadRequestException('Leadlar o‘tkaziladigan foydalanuvchi topilmadi');
                 for (const lead of owned.rows) {
@@ -1740,8 +1770,10 @@ let ApiController = class ApiController {
     // LEADS LIST
     // GET /api/leads
     // ----------------------------------------
-    async leads() {
-        const { rows } = await database_1.pool.query(`SELECT *
+    async leads(req) {
+        const { rows } = req.user.role === 'sales'
+            ? await database_1.pool.query(`SELECT * FROM leads WHERE data->>'salesManagerId' = $1 ORDER BY created_at DESC`, [String(req.user.id)])
+            : await database_1.pool.query(`SELECT *
        FROM leads
        ORDER BY created_at DESC`);
         return rows.map(mapped);
@@ -1750,8 +1782,13 @@ let ApiController = class ApiController {
     // LEAD HISTORY
     // GET /api/leads/:id/events
     // ----------------------------------------
-    async events(rawId) {
+    async events(rawId, req) {
         const id = parse(idSchema, rawId);
+        if (req.user.role === 'sales') {
+            const lead = await database_1.pool.query('SELECT data FROM leads WHERE id = $1', [id]);
+            if (!lead.rows[0] || !salesOwns(req.user, lead.rows[0].data))
+                throw new common_1.NotFoundException('Lead topilmadi');
+        }
         const { rows } = await database_1.pool.query(`SELECT
          e.id,
          e.description,
@@ -1768,7 +1805,7 @@ let ApiController = class ApiController {
     // POST /api/leads
     // ----------------------------------------
     async create(body, req) {
-        return this.save(body, req.user.id);
+        return this.save(body, req.user);
     }
     // ----------------------------------------
     // UPDATE LEAD
@@ -1792,13 +1829,83 @@ let ApiController = class ApiController {
             version: versionSchema,
         }).passthrough(), body);
         const { version, ...data } = payload;
-        return this.save(data, req.user.id, id, version);
+        return this.save(data, req.user, id, version);
     }
     // ----------------------------------------
     // SAVE LEAD
     // PostgreSQL transaction
     // ----------------------------------------
-    async save(body, actor, id, version) {
+    // Sales handover rules. Keeps stored sales fields that the body leaves out, then:
+    // - call centre (operator/admin) hands a lead to a sales manager (role 'sales'); stage starts at 'assigned';
+    // - only the sales manager and admins move the sales stage; operators see it read-only;
+    // - a sales manager cannot pass the lead to someone else; leads they create are their own.
+    // Returns a history line, or '' when nothing about the handover changed.
+    async applySales(client, user, data, old) {
+        for (const key of ['salesManagerId', 'salesStage', 'salesLostReason', 'handedOffAt', 'handedOffBy']) {
+            if (data[key] === undefined)
+                data[key] = old[key] ?? (key === 'salesLostReason' ? '' : null);
+        }
+        if (user.role === 'sales') {
+            if (old.salesManagerId == null) {
+                data.salesManagerId = user.id;
+                data.handedOffAt = new Date().toISOString();
+                data.handedOffBy = user.id;
+                data.salesStage = data.salesStage || 'assigned';
+            }
+            else {
+                data.salesManagerId = old.salesManagerId;
+                data.handedOffAt = old.handedOffAt ?? null;
+                data.handedOffBy = old.handedOffBy ?? null;
+            }
+        }
+        else {
+            if (user.role !== 'admin') {
+                data.salesStage = old.salesStage ?? null;
+                data.salesLostReason = old.salesLostReason ?? '';
+            }
+            if (data.salesManagerId != null && Number(data.salesManagerId) !== Number(old.salesManagerId)) {
+                const target = await client.query("SELECT id, name FROM users WHERE id = $1 AND role = 'sales' AND deleted_at IS NULL", [data.salesManagerId]);
+                if (!target.rowCount)
+                    throw new common_1.BadRequestException('Sotuv menejeri topilmadi');
+                data.handedOffAt = new Date().toISOString();
+                data.handedOffBy = user.id;
+                data.salesStage = 'assigned';
+                data.salesLostReason = '';
+                return 'Sotuv bo‘limiga yo‘naltirildi: ' + target.rows[0].name;
+            }
+            if (data.salesManagerId == null && old.salesManagerId != null) {
+                if (user.role !== 'admin') {
+                    data.salesManagerId = old.salesManagerId;
+                    data.handedOffAt = old.handedOffAt ?? null;
+                    data.handedOffBy = old.handedOffBy ?? null;
+                }
+                else {
+                    data.salesStage = null;
+                    data.handedOffAt = null;
+                    data.handedOffBy = null;
+                    data.salesLostReason = '';
+                    return 'Sotuv bo‘limidan qaytarildi';
+                }
+            }
+            data.handedOffAt = data.salesManagerId == null ? null : (old.handedOffAt ?? data.handedOffAt ?? null);
+            data.handedOffBy = data.salesManagerId == null ? null : (old.handedOffBy ?? data.handedOffBy ?? null);
+        }
+        if (data.salesManagerId == null) {
+            data.salesStage = null;
+            return '';
+        }
+        if (!data.salesStage)
+            data.salesStage = 'assigned';
+        if (data.salesStage === 'lost' && !String(data.salesLostReason || '').trim())
+            throw new common_1.BadRequestException('Sotuvda rad etilish sababini yozing');
+        if (data.salesStage !== 'lost')
+            data.salesLostReason = '';
+        if (old.salesStage && old.salesStage !== data.salesStage)
+            return 'Sotuv bosqichi: ' + (SALES_STAGE_LABELS[old.salesStage] || old.salesStage) + ' → ' + (SALES_STAGE_LABELS[data.salesStage] || data.salesStage);
+        return '';
+    }
+    async save(body, user, id, version) {
+        const actor = user.id;
         const data = parse(validation_1.leadSchema, body);
         const client = await database_1.pool.connect();
         let transactionStarted = false;
@@ -1827,10 +1934,15 @@ let ApiController = class ApiController {
                     throw new common_1.ConflictException('Lead boshqa operator tomonidan yangilandi. ' +
                         'Oynani yopib, yangilangan kartani oching.');
                 }
+                if (!salesOwns(user, old.data))
+                    throw new common_1.NotFoundException('Lead topilmadi');
                 description =
                     old.data.status !== data.status
                         ? `Status: ${old.data.status} → ${data.status}`
                         : 'Lead ma’lumotlari yangilandi';
+                const sales = await this.applySales(client, user, data, old.data);
+                if (sales)
+                    description = sales + (old.data.status !== data.status ? '; ' + description : '');
                 result = await client.query(`UPDATE leads
            SET
              data = $1,
@@ -1840,6 +1952,9 @@ let ApiController = class ApiController {
            RETURNING *`, [data, id]);
             }
             else {
+                const sales = await this.applySales(client, user, data, {});
+                if (sales)
+                    description += '; ' + sales;
                 id = (0, node_crypto_1.randomUUID)();
                 result = await client.query(`INSERT INTO leads (
              id,
@@ -2183,16 +2298,18 @@ __decorate([
 __decorate([
     (0, common_1.Get)('leads'),
     (0, common_1.UseGuards)(AuthGuard),
+    __param(0, (0, common_1.Req)()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", []),
+    __metadata("design:paramtypes", [Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "leads", null);
 __decorate([
     (0, common_1.Get)('leads/:id/events'),
     (0, common_1.UseGuards)(AuthGuard),
     __param(0, (0, common_1.Param)('id')),
+    __param(1, (0, common_1.Req)()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String]),
+    __metadata("design:paramtypes", [String, Object]),
     __metadata("design:returntype", Promise)
 ], ApiController.prototype, "events", null);
 __decorate([

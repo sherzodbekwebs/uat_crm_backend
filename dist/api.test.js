@@ -63,6 +63,7 @@ const pg_1 = __importDefault(require("pg"));
     const base = `http://127.0.0.1:${address.port}/api`;
     let token = '';
     async function req(path, method = 'GET', body) { const r = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, data: await r.json() }; }
+    const payloadOf = (l) => { const { id, createdAt, updatedAt, ...rest } = l; return rest; };
     try {
         strict_1.default.equal((await req('/leads')).status, 401);
         strict_1.default.equal((await req('/auth/login', 'POST', { username: 'admin', password: 'bad' })).status, 401);
@@ -326,6 +327,42 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal((await req('/leads/' + doomed.data.id, 'DELETE')).status, 404);
         strict_1.default.equal((await req('/leads')).data.some((l) => l.id === doomed.data.id), false);
         strict_1.default.equal(op3.status, 201);
+        // Sales department: the call centre hands a lead to a sales manager, who sees only their own leads.
+        const sales1 = await req('/admin/users', 'POST', { username: 'sales1', name: 'Sotuv Bir', role: 'sales', password: 'sales-one-password' });
+        strict_1.default.equal(sales1.status, 201);
+        const sales2 = await req('/admin/users', 'POST', { username: 'sales2', name: 'Sotuv Ikki', role: 'sales', password: 'sales-two-password' });
+        strict_1.default.equal(sales2.status, 201);
+        const mine = await req('/leads', 'POST', { ...d, phone: '+998901230001' });
+        const other = await req('/leads', 'POST', { ...d, phone: '+998901230002' });
+        token = (await req('/auth/login', 'POST', { username: 'operator3', password: 'operator-three-password' })).data.token;
+        strict_1.default.equal((await req('/leads/' + mine.data.id, 'PUT', { ...d, phone: '+998901230001', salesManagerId: op3.data.id, version: 1 })).status, 400); // not a sales user
+        const handed = await req('/leads/' + mine.data.id, 'PUT', { ...d, phone: '+998901230001', salesManagerId: sales1.data.id, version: 1 });
+        strict_1.default.equal(handed.status, 200);
+        strict_1.default.equal(handed.data.salesStage, 'assigned');
+        strict_1.default.ok(handed.data.handedOffAt);
+        const opMove = await req('/leads/' + mine.data.id, 'PUT', { ...payloadOf(handed.data), salesStage: 'contract' });
+        strict_1.default.equal(opMove.status, 200);
+        strict_1.default.equal(opMove.data.salesStage, 'assigned'); // operators see the sales stage read-only
+        await req('/leads/' + other.data.id, 'PUT', { ...d, phone: '+998901230002', salesManagerId: sales2.data.id, version: 1 });
+        token = (await req('/auth/login', 'POST', { username: 'sales1', password: 'sales-one-password' })).data.token;
+        const salesLeads = (await req('/leads')).data;
+        strict_1.default.deepEqual(salesLeads.map((l) => l.id), [mine.data.id]);
+        strict_1.default.equal((await req('/leads/' + other.data.id + '/events')).status, 404);
+        strict_1.default.equal((await req('/leads/' + other.data.id, 'PUT', { ...d, phone: '+998901230002', version: 2 })).status, 404);
+        strict_1.default.equal((await req('/calls')).status, 403);
+        strict_1.default.equal((await req('/instagram/conversations')).status, 403);
+        strict_1.default.equal((await req('/admin/users')).status, 403);
+        const moved = await req('/leads/' + mine.data.id, 'PUT', { ...payloadOf(opMove.data), salesStage: 'quote', salesManagerId: sales2.data.id });
+        strict_1.default.equal(moved.status, 200);
+        strict_1.default.equal(moved.data.salesStage, 'quote');
+        strict_1.default.equal(moved.data.salesManagerId, sales1.data.id); // cannot pass it on
+        strict_1.default.equal((await req('/leads/' + mine.data.id, 'PUT', { ...payloadOf(moved.data), salesStage: 'lost' })).status, 400);
+        const keep = await req('/leads/' + mine.data.id, 'PUT', { ...d, phone: '+998901230001', notes: 'eski mijoz', version: moved.data.version }); // fields left out stay
+        strict_1.default.equal(keep.data.salesStage, 'quote');
+        strict_1.default.equal(keep.data.salesManagerId, sales1.data.id);
+        strict_1.default.match((await req('/leads/' + mine.data.id + '/events')).data[1].description, /Yo‘naltirildi → Hisob/);
+        token = adminToken;
+        strict_1.default.equal((await req('/leads')).data.filter((l) => l.salesManagerId).length, 2);
         // PBX: signed events, missed calls become call-backs, the call log and recordings.
         process.env.PBX_EVENT_SECRET = 'e'.repeat(40);
         process.env.PBX_SIP_SECRET = 's'.repeat(40);
