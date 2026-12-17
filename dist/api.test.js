@@ -450,6 +450,44 @@ const pg_1 = __importDefault(require("pg"));
         strict_1.default.equal((await req('/calls/missed-count')).data.count, 1);
         for (const key of ['PBX_EVENT_SECRET', 'PBX_SIP_SECRET', 'PBX_WS_URL', 'PBX_SIP_DOMAIN', 'PBX_RECORDINGS_URL'])
             delete process.env[key];
+        // A CallFlow account for the browser phone: the password is kept encrypted and only given to its user.
+        const setSip = await req('/admin/users/1', 'PUT', { name: 'Admin', role: 'admin', sipLogin: 't67_1001_d1', sipPassword: 'sip-secret-1' });
+        strict_1.default.equal(setSip.status, 200);
+        strict_1.default.equal(setSip.data.sipLogin, 't67_1001_d1');
+        strict_1.default.equal(setSip.data.hasSipPassword, true);
+        strict_1.default.equal(JSON.stringify(setSip.data).includes('sip-secret-1'), false);
+        strict_1.default.equal(JSON.stringify((await req('/admin/users')).data).includes('sip-secret-1'), false);
+        strict_1.default.equal((await req('/admin/users/' + op3.data.id, 'PUT', { name: 'Operator Three', role: 'operator', sipLogin: 't67_1001_d1' })).status, 409);
+        const provider = (await req('/pbx/me')).data;
+        strict_1.default.deepEqual(provider, { enabled: true, provider: 'callflow', wsUrl: 'wss://sip.callflow.uz/ws', domain: 'sip.callflow.uz', extension: 't67_1001_d1', password: 'sip-secret-1', record: true });
+        // the browser reports the call when it ends, then uploads its recording
+        const web = await req('/calls/web', 'POST', { sipCallId: 'abc1', direction: 'outbound', phone: '935550000', status: 'answered', durationSec: 42 });
+        strict_1.default.equal(web.status, 201);
+        strict_1.default.equal((await req('/calls/web', 'POST', { sipCallId: 'abc1', direction: 'outbound', phone: '935550000', status: 'answered', durationSec: 42 })).data.id, web.data.id);
+        const webRow = (await req('/calls?leadId=' + missedLead.id)).data.find((c) => c.id === web.data.id);
+        strict_1.default.equal(webRow.duration, 42);
+        strict_1.default.equal(webRow.extension, 't67_1001_d1');
+        strict_1.default.equal(webRow.hasRecording, false);
+        const sound = new Uint8Array(300).fill(9);
+        const up = (type) => fetch(base + '/calls/' + web.data.id + '/audio', { method: 'POST', headers: { 'Content-Type': type, Authorization: 'Bearer ' + token }, body: sound });
+        strict_1.default.equal((await up('text/plain')).status, 400);
+        strict_1.default.equal((await up('audio/webm;codecs=opus')).status, 201);
+        const played = await fetch(base + '/calls/' + web.data.id + '/recording', { headers: { Authorization: 'Bearer ' + token } });
+        strict_1.default.equal(played.status, 200);
+        strict_1.default.equal(played.headers.get('content-type'), 'audio/webm');
+        strict_1.default.equal((await played.arrayBuffer()).byteLength, 300);
+        // a missed inbound call from the browser phone becomes a call-back like the PBX ones
+        await req('/calls/web', 'POST', { sipCallId: 'abc2', direction: 'inbound', phone: '+998 90 777 66 55', status: 'missed' });
+        strict_1.default.ok((await req('/leads')).data.find((l) => l.phone === '+998907776655' && l.followUpAt));
+        // the same call missed by a second operator of the group is not logged twice
+        const twin = await req('/calls/web', 'POST', { sipCallId: 'abc3', direction: 'inbound', phone: '907776655', status: 'missed' });
+        strict_1.default.equal(twin.data.duplicate, true);
+        strict_1.default.equal((await req('/calls?phone=907776655')).data.length, 1);
+        // clearing the login forgets the password
+        const cleared = await req('/admin/users/1', 'PUT', { name: 'Admin', role: 'admin', sipLogin: '' });
+        strict_1.default.equal(cleared.data.sipLogin, null);
+        strict_1.default.equal(cleared.data.hasSipPassword, false);
+        strict_1.default.equal((await req('/pbx/me')).data.enabled, false);
     }
     finally {
         await app.close();

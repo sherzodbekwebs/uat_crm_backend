@@ -40,7 +40,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { z } from 'zod';
 
 import { pool, migrate } from './database';
-import { pbxConfig, verifyPbxSignature, sipPassword, recordingUrl, normalizePhone, phoneKey } from './pbx';
+import { pbxConfig, verifyPbxSignature, sipPassword, recordingUrl, normalizePhone, phoneKey, sealSecret, openSecret, providerPhone } from './pbx';
 import { leadSchema, normalizeProducts, matchSiteProduct } from './validation';
 import { PRIVACY_HTML, DATA_DELETION_HTML } from './legal';
 
@@ -773,7 +773,7 @@ class AuthGuard implements CanActivate {
     return true;
   }
 }
-const SALES_ALLOWED = /^\/api\/(leads(\/.*)?|users|products|catalog|pbx\/me|me)$/;
+const SALES_ALLOWED = /^\/api\/(leads(\/.*)?|users|products|catalog|pbx\/me|me|calls\/web|calls\/\d+\/audio)$/;
 
 // A sales manager may only see and change leads whose salesManagerId is their own id.
 function salesOwns(user: AuthUser, data: any) {
@@ -1557,12 +1557,21 @@ class ApiController {
   }
 
   // What the browser phone needs to register: only for users with an extension.
+  // A user with a provider account (CallFlow login and password, entered by the admin) registers
+  // straight with the provider; otherwise the own PBX is used when it is configured.
   @Get('pbx/me')
   @UseGuards(AuthGuard)
+  @Header('Cache-Control', 'no-store')
   async pbxMe(@Req() req: AuthRequest) {
+    const user = (await pool.query('SELECT sip_extension, sip_login, sip_password_enc FROM users WHERE id = $1', [req.user.id])).rows[0];
+    if (user?.sip_login && user?.sip_password_enc) {
+      const password = openSecret(user.sip_password_enc);
+      if (!password) return { enabled: false, reason: 'bad_secret' };
+      return { enabled: true, provider: 'callflow', ...providerPhone(), extension: user.sip_login, password, record: true };
+    }
     const config = pbxConfig();
     if (!config) return { enabled: false, reason: 'not_configured' };
-    const ext = (await pool.query('SELECT sip_extension FROM users WHERE id = $1', [req.user.id])).rows[0]?.sip_extension;
+    const ext = user?.sip_extension;
     if (!ext) return { enabled: false, reason: 'no_extension' };
     return { enabled: true, wsUrl: config.wsUrl, domain: config.sipDomain, extension: ext, password: sipPassword(config.sipSecret, ext) };
   }
@@ -1598,6 +1607,71 @@ class ApiController {
     return rows.map((row: any) => ({ ...row, needsCallback: needsCallback(row, answeredAfter) }));
   }
 
+  // A call made or taken in the browser phone (provider account): the browser reports it when it
+  // ends. Missed inbound calls become call-backs, as with the own PBX.
+  @Post('calls/web')
+  @UseGuards(AuthGuard)
+  async webCall(@Body() body: unknown, @Req() req: AuthRequest) {
+    const e = parse(z.object({
+      sipCallId: z.string().trim().min(1).max(200),
+      direction: z.enum(['inbound', 'outbound']),
+      phone: z.string().trim().max(40).default(''),
+      status: z.enum(['answered', 'missed', 'busy', 'failed', 'no_answer']),
+      startedAt: z.string().datetime({ offset: true }).optional(),
+      durationSec: z.coerce.number().int().min(0).max(86400).default(0),
+    }).strict(), body);
+    const phone = normalizePhone(e.phone || "");
+    const started = e.startedAt && Math.abs(Date.now() - Date.parse(e.startedAt)) < 86400000 ? new Date(e.startedAt) : new Date();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const me = (await client.query('SELECT sip_login, sip_extension FROM users WHERE id = $1', [req.user.id])).rows[0];
+      const pbxId = `web:${req.user.id}:${e.sipCallId}`;
+      const old = (await client.query('SELECT id FROM calls WHERE pbx_id = $1', [pbxId])).rows[0];
+      if (old) { await client.query('COMMIT'); return { id: old.id }; }
+      // A call ringing several operators at once is reported missed by each of them: keep one.
+      if (e.direction === 'inbound' && e.status !== 'answered' && phone) {
+        const twin = (await client.query("SELECT id FROM calls WHERE pbx_id LIKE 'web:%' AND direction = 'inbound' AND customer_phone = $1 AND started_at > $2", [phone, new Date(started.getTime() - 120000)])).rows[0];
+        if (twin) { await client.query('COMMIT'); return { id: twin.id, duplicate: true }; }
+      }
+      const lead = phone ? await findLeadByPhone(client, phone) : null;
+      const answered = e.status === 'answered';
+      const call = (await client.query(
+        `INSERT INTO calls (pbx_id, direction, customer_phone, extension, user_id, status, started_at, answered_at, ended_at, duration_sec, lead_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING *`,
+        [pbxId, e.direction, phone, me?.sip_login || me?.sip_extension || '', req.user.id, e.status, started, answered ? new Date(Math.max(started.getTime(), Date.now() - (e.durationSec ?? 0) * 1000)) : null, answered ? (e.durationSec ?? 0) : 0, lead?.id ?? null],
+      )).rows[0];
+      if (call.direction === 'inbound' && MISSED_STATUSES.has(e.status)) {
+        const leadId = await recordMissedCall(client, call);
+        if (leadId && !call.lead_id) await client.query('UPDATE calls SET lead_id = $2 WHERE id = $1', [call.id, leadId]);
+      }
+      await client.query('COMMIT');
+      return { id: call.id };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  // The recording of a browser-phone call (both voices), sent once by the operator who had the call.
+  @Post('calls/:id/audio')
+  @UseGuards(AuthGuard)
+  async uploadCallAudio(@Param('id') rawId: string, @Req() req: any) {
+    const id = parse(z.coerce.number().int().positive(), rawId);
+    const mime = String(req.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!['audio/webm', 'audio/ogg', 'audio/mp4'].includes(mime)) throw new BadRequestException('Audio formati noto‘g‘ri');
+    const data: Buffer = req.body;
+    if (!Buffer.isBuffer(data) || data.length < 100) throw new BadRequestException('Audio bo‘sh');
+    const call = (await pool.query('SELECT id, user_id, recording FROM calls WHERE id = $1', [id])).rows[0];
+    if (!call || (call.user_id !== req.user.id && req.user.role !== 'admin')) throw new NotFoundException('Qo‘ng‘iroq topilmadi');
+    if (call.recording) return { ok: true, duplicate: true };
+    await pool.query('INSERT INTO call_audio (call_id, mime, size, data) VALUES ($1, $2, $3, $4) ON CONFLICT (call_id) DO NOTHING', [id, mime, data.length, data]);
+    await pool.query("UPDATE calls SET recording = 'web' WHERE id = $1", [id]);
+    return { ok: true };
+  }
+
   // Missed inbound calls of the last 7 days still waiting for a call back (sidebar badge).
   @Get('calls/missed-count')
   @UseGuards(AuthGuard)
@@ -1620,11 +1694,20 @@ class ApiController {
   @Get('calls/:id/recording')
   @UseGuards(AuthGuard)
   async callRecording(@Param('id') rawId: string, @Res() res: any) {
-    const config = pbxConfig();
-    if (!config?.recordingsUrl) throw new ServiceUnavailableException('ATS sozlanmagan');
     const id = parse(z.coerce.number().int().positive(), rawId);
     const file = (await pool.query('SELECT recording FROM calls WHERE id = $1', [id])).rows[0]?.recording;
     if (!file) throw new NotFoundException('Yozuv yo‘q');
+    if (file === 'web') {
+      const audio = (await pool.query('SELECT mime, data FROM call_audio WHERE call_id = $1', [id])).rows[0];
+      if (!audio) throw new NotFoundException('Yozuv topilmadi');
+      const data: Buffer = Buffer.isBuffer(audio.data) ? audio.data : Buffer.from(audio.data);
+      res.setHeader('Content-Type', audio.mime);
+      res.setHeader('Content-Length', String(data.length));
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.end(data);
+    }
+    const config = pbxConfig();
+    if (!config?.recordingsUrl) throw new ServiceUnavailableException('ATS sozlanmagan');
     let upstream: Response;
     try {
       upstream = await fetch(recordingUrl(config, file), { signal: AbortSignal.timeout(30000) });
@@ -1750,7 +1833,7 @@ class ApiController {
   @UseGuards(AuthGuard)
   async adminUsers(@Req() req: AuthRequest) {
     if (req.user.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
-    return (await pool.query("SELECT u.id, u.username, u.name, u.role, u.sip_extension AS \"sipExtension\", count(l.id)::int AS \"leadCount\" FROM users u LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text WHERE u.deleted_at IS NULL GROUP BY u.id, u.username, u.name, u.role, u.sip_extension ORDER BY u.id")).rows;
+    return (await pool.query("SELECT u.id, u.username, u.name, u.role, u.sip_extension AS \"sipExtension\", u.sip_login AS \"sipLogin\", (u.sip_password_enc IS NOT NULL) AS \"hasSipPassword\", count(l.id)::int AS \"leadCount\" FROM users u LEFT JOIN leads l ON l.data->>'operatorId' = u.id::text WHERE u.deleted_at IS NULL GROUP BY u.id, u.username, u.name, u.role, u.sip_extension, u.sip_login, u.sip_password_enc ORDER BY u.id")).rows;
   }
 
   @Post('admin/users')
@@ -1777,7 +1860,7 @@ class ApiController {
   async updateUser(@Param('id') rawId: string, @Body() body: unknown, @Req() req: AuthRequest) {
     if (req.user.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
     const id = parse(z.coerce.number().int().positive(), rawId);
-    const data = parse(z.object({ name:z.string().trim().min(2).max(120), role:z.enum(['admin','operator','sales']), password:z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes').optional(), sipExtension:z.string().trim().regex(/^\d{3,5}$/, 'Ichki raqam 3–5 ta raqamdan iborat bo‘lsin').nullable().optional().or(z.literal('').transform(() => null)) }).strict(),body);
+    const data = parse(z.object({ name:z.string().trim().min(2).max(120), role:z.enum(['admin','operator','sales']), password:z.string().min(12).max(72).refine(value => Buffer.byteLength(value, 'utf8') <= 72, 'Password must not exceed 72 UTF-8 bytes').optional(), sipExtension:z.string().trim().regex(/^\d{3,5}$/, 'Ichki raqam 3–5 ta raqamdan iborat bo‘lsin').nullable().optional().or(z.literal('').transform(() => null)), sipLogin:z.string().trim().regex(/^[A-Za-z0-9._@-]{2,80}$/, 'SIP login noto‘g‘ri').nullable().optional().or(z.literal('').transform(() => null)), sipPassword:z.string().min(4, 'SIP parol juda qisqa').max(128).optional().or(z.literal('').transform(() => undefined)) }).strict(),body);
     if (id === req.user.id && data.role !== 'admin') throw new BadRequestException('O‘z administrator huquqingizni olib tashlay olmaysiz');
     const passwordHash = data.password ? await hash(data.password,12) : null;
     const client = await pool.connect();
@@ -1790,8 +1873,18 @@ class ApiController {
         const taken = await client.query('SELECT 1 FROM users WHERE sip_extension = $1 AND id <> $2 AND deleted_at IS NULL', [data.sipExtension, id]);
         if (taken.rowCount) throw new ConflictException('Bu ichki raqam boshqa foydalanuvchiga biriktirilgan');
       }
+      if (data.sipLogin) {
+        const taken = await client.query('SELECT 1 FROM users WHERE sip_login = $1 AND id <> $2 AND deleted_at IS NULL', [data.sipLogin, id]);
+        if (taken.rowCount) throw new ConflictException('Bu SIP login boshqa foydalanuvchiga biriktirilgan');
+      }
+      // Clearing the login also forgets the password; a new password needs a login.
+      if (data.sipLogin === null) await client.query('UPDATE users SET sip_login = NULL, sip_password_enc = NULL WHERE id = $1', [id]);
+      else {
+        if (data.sipLogin) await client.query('UPDATE users SET sip_login = $2 WHERE id = $1', [id, data.sipLogin]);
+        if (data.sipPassword) await client.query('UPDATE users SET sip_password_enc = $2 WHERE id = $1', [id, sealSecret(data.sipPassword)]);
+      }
       const result = await client.query(
-        'UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash),sip_extension=CASE WHEN $5::boolean THEN $6::text ELSE sip_extension END WHERE id=$4 AND deleted_at IS NULL RETURNING id,username,name,role,sip_extension AS "sipExtension"',
+        'UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash),sip_extension=CASE WHEN $5::boolean THEN $6::text ELSE sip_extension END WHERE id=$4 AND deleted_at IS NULL RETURNING id,username,name,role,sip_extension AS "sipExtension",sip_login AS "sipLogin",(sip_password_enc IS NOT NULL) AS "hasSipPassword"',
         [data.name,data.role,passwordHash,id,data.sipExtension!==undefined,data.sipExtension ?? null]);
       if (!result.rowCount) throw new NotFoundException('Foydalanuvchi topilmadi');
       await client.query('COMMIT');
@@ -1845,7 +1938,7 @@ class ApiController {
             [lead.id, req.user.id, `Mas’ul operator: ${target.name} → ${heir.name} (foydalanuvchi o‘chirildi)`]);
         }
       }
-      await client.query('UPDATE users SET deleted_at = NOW(), username = $1, sip_extension = NULL WHERE id = $2', [`${target.username}#deleted-${id}`, id]);
+      await client.query('UPDATE users SET deleted_at = NOW(), username = $1, sip_extension = NULL, sip_login = NULL, sip_password_enc = NULL WHERE id = $2', [`${target.username}#deleted-${id}`, id]);
       await client.query('COMMIT');
       return { ok: true, transferred: owned.rowCount || 0, transferTo: heir?.id ?? null };
     } catch (error) {
@@ -2314,6 +2407,8 @@ export async function start() {
 
   // Security headers.
   app.use(helmet());
+  // Call recordings arrive as raw audio (up to ~25 MB, about two hours of speech).
+  app.use(/^\/api\/calls\/\d+\/audio$/, require('express').raw({ type: ['audio/webm', 'audio/ogg', 'audio/mp4'], limit: '25mb' }));
 
   // Trust only the explicitly configured proxy hops.
   // Configure this only after checking the hosting setup.
