@@ -10,6 +10,8 @@ export const leadSchema=z.object({
  customerType:z.enum(['legal','entrepreneur','individual','']),
  products:z.array(z.object({id:z.string().max(100),name:z.string().min(1).max(250)}).strict()).max(30).default([]),
  paymentType:z.enum(['cash','leasing','installment','transfer','undecided']), offerSent:z.enum(['yes','no']),
+
+ // Reasons match the CRM's "Rad etildi" choices; 'other' stays for older leads.
  rejectionReason:z.enum(['','mistaken','expensive','price_only','no_answer','unsuitable','not_sales','wrong_phone','other']).default(''), rejectionOther:z.string().trim().max(1000).default(''),
  phone:z.string().transform(s=>s.replace(/[\s()-]/g,'')).pipe(z.string().regex(/^\+\d{9,15}$/,'Telefonni +998901234567 shaklida kiriting')),
  source:z.enum(['website','instagram','phone','telegram','visit','referral','other']), sourceOther:z.string().trim().max(200).default(''),
