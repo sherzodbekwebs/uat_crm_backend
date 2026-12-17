@@ -14,7 +14,7 @@ exports.leadSchema = zod_1.z.object({
     customerType: zod_1.z.enum(['legal', 'entrepreneur', 'individual', '']),
     products: zod_1.z.array(zod_1.z.object({ id: zod_1.z.string().max(100), name: zod_1.z.string().min(1).max(250) }).strict()).max(30).default([]),
     paymentType: zod_1.z.enum(['cash', 'leasing', 'installment', 'transfer', 'undecided']), offerSent: zod_1.z.enum(['yes', 'no']),
-    rejectionReason: zod_1.z.enum(['', 'expensive', 'unsuitable', 'price_only', 'other']).default(''), rejectionOther: zod_1.z.string().trim().max(1000).default(''),
+    rejectionReason: zod_1.z.enum(['', 'mistaken', 'expensive', 'price_only', 'no_answer', 'unsuitable', 'not_sales', 'wrong_phone', 'other']).default(''), rejectionOther: zod_1.z.string().trim().max(1000).default(''),
     phone: zod_1.z.string().transform(s => s.replace(/[\s()-]/g, '')).pipe(zod_1.z.string().regex(/^\+\d{9,15}$/, 'Telefonni +998901234567 shaklida kiriting')),
     source: zod_1.z.enum(['website', 'instagram', 'phone', 'telegram', 'visit', 'referral', 'other']), sourceOther: zod_1.z.string().trim().max(200).default(''),
     operatorId: zod_1.z.number().int().positive(), status: zod_1.z.enum(exports.statuses).default('new'),
