@@ -87,7 +87,7 @@ export function openSecret(value: string): string | null {
   } catch { return null; }
 }
 
-/** Browser phone settings for a provider account (CallFlow by default). */
+/** Browser phone settings for a provider account (CallFlow by default; SIP_PROVIDER_* override them). */
 export function providerPhone() {
   return {
     wsUrl: (process.env.SIP_PROVIDER_WS_URL || 'wss://sip.callflow.uz/ws').trim(),
