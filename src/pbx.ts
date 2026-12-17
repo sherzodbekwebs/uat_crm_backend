@@ -4,7 +4,7 @@
 // (header X-PBX-Signature: sha256=<hex HMAC of the raw body>). Recordings stay on the PBX;
 // the CRM fetches them with a short-lived signed link. SIP passwords are not stored anywhere:
 // both the CRM and the PBX install script derive them from PBX_SIP_SECRET and the extension.
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 export type PbxConfig = {
   eventSecret: string;
@@ -60,37 +60,4 @@ export function normalizePhone(value: string) {
 /** Last 9 digits: matches +998901234567, 998901234567 and 901234567 to the same customer. */
 export function phoneKey(value: string) {
   return String(value || '').replace(/\D/g, '').slice(-9);
-}
-
-// Secrets kept in the database (operators' SIP passwords): AES-256-GCM with a key taken from
-// SIP_CRED_KEY, or derived from JWT_SECRET when that is not set. Changing the key means the
-// passwords have to be entered again.
-function credentialKey() {
-  const base = (process.env.SIP_CRED_KEY || process.env.JWT_SECRET || '').trim();
-  if (base.length < 32) throw new Error('SIP_CRED_KEY or JWT_SECRET must contain at least 32 characters');
-  return createHash('sha256').update('uat-crm sip credentials:' + base).digest();
-}
-export function sealSecret(value: string) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', credentialKey(), iv);
-  const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-  return ['s1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), data.toString('base64')].join(':');
-}
-/** null when the value cannot be opened (another key, damaged). */
-export function openSecret(value: string): string | null {
-  const parts = String(value || '').split(':');
-  if (parts.length !== 4 || parts[0] !== 's1') return null;
-  try {
-    const decipher = createDecipheriv('aes-256-gcm', credentialKey(), Buffer.from(parts[1], 'base64'));
-    decipher.setAuthTag(Buffer.from(parts[2], 'base64'));
-    return Buffer.concat([decipher.update(Buffer.from(parts[3], 'base64')), decipher.final()]).toString('utf8');
-  } catch { return null; }
-}
-
-/** Browser phone settings for a provider account (CallFlow by default; SIP_PROVIDER_* override them). */
-export function providerPhone() {
-  return {
-    wsUrl: (process.env.SIP_PROVIDER_WS_URL || 'wss://sip.callflow.uz/ws').trim(),
-    domain: (process.env.SIP_PROVIDER_DOMAIN || 'sip.callflow.uz').trim(),
-  };
 }

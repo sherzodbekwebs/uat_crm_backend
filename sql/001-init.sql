@@ -117,16 +117,9 @@ ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
 ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('admin','operator','sales'));
 CREATE INDEX IF NOT EXISTS leads_sales_manager_idx ON leads((data->>'salesManagerId'));
 
--- CallFlow (or another SIP provider) account of each user for the browser phone; the password is
--- stored encrypted (AES-256-GCM, see sealSecret in src/pbx.ts) and only sent to that user.
-ALTER TABLE users ADD COLUMN IF NOT EXISTS sip_login TEXT;
-ALTER TABLE users ADD COLUMN IF NOT EXISTS sip_password_enc TEXT;
--- Calls recorded by the browser phone (both voices), uploaded when the call ends.
-CREATE TABLE IF NOT EXISTS call_audio (
- call_id BIGINT PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
- mime TEXT NOT NULL,
- size INTEGER NOT NULL,
- data BYTEA NOT NULL,
- created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
+-- The CallFlow browser phone was removed (CallFlow's WebSocket does not take browser audio).
+-- Forget the SIP logins and encrypted passwords entered for it, its test calls and their audio.
+DROP TABLE IF EXISTS call_audio;
+DELETE FROM calls WHERE pbx_id LIKE 'web:%';
+ALTER TABLE users DROP COLUMN IF EXISTS sip_password_enc;
+ALTER TABLE users DROP COLUMN IF EXISTS sip_login;
