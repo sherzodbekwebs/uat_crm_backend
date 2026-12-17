@@ -1535,6 +1535,7 @@ let ApiController = class ApiController {
             throw new common_1.BadRequestException('Telefon raqami noto‘g‘ri');
         const kind = { callback: 'Qayta qo‘ng‘iroq so‘rovi', home_application: 'Bosh sahifadagi ariza', contact: 'Aloqa formasi', price: 'Narx so‘rovi' }[data.source || ''] || 'Saytdan ariza';
         const note = [`[Sayt] ${kind}`, data.product && `Mahsulot: ${data.product}`, data.message, data.page && `Sahifa: ${data.page}`].filter(Boolean).join('\n').slice(0, 3000);
+        const product = (0, validation_1.matchSiteProduct)(await siteCatalog(), [data.product, data.message, data.page].join('\n'));
         const client = await database_1.pool.connect();
         try {
             await client.query('BEGIN');
@@ -1542,7 +1543,9 @@ let ApiController = class ApiController {
             const recent = (await client.query("SELECT id, data FROM leads WHERE data->>'phone' = $1 AND created_at > NOW() - interval '24 hours' ORDER BY created_at DESC LIMIT 1 FOR UPDATE", [phone])).rows[0];
             if (recent) {
                 const notes = [recent.data.notes, note].filter(Boolean).join('\n\n').slice(0, 5000);
-                await client.query('UPDATE leads SET data = $1, version = version + 1, updated_at = NOW() WHERE id = $2', [{ ...recent.data, notes }, recent.id]);
+                const had = Array.isArray(recent.data.products) ? recent.data.products : [];
+                const products = product && !had.some((p) => p.id === product.id) ? [...had, product].slice(0, 30) : had;
+                await client.query('UPDATE leads SET data = $1, version = version + 1, updated_at = NOW() WHERE id = $2', [{ ...recent.data, notes, products }, recent.id]);
                 await client.query('INSERT INTO lead_events (lead_id, actor_id, description) VALUES ($1, $2, $3)', [recent.id, recent.data.operatorId, 'Saytdan qayta murojaat']);
                 await client.query('COMMIT');
                 return { ok: true, duplicate: true };
@@ -1552,7 +1555,7 @@ let ApiController = class ApiController {
                 throw new common_1.ServiceUnavailableException('CRM foydalanuvchisi yo‘q');
             const lead = {
                 fullName: data.name, company: '', industry: '', region: '', city: '',
-                customerType: '', products: [{ id: 'site', name: data.product || 'Saytdan so‘rov' }],
+                customerType: '', products: product ? [product] : [],
                 paymentType: 'undecided', offerSent: 'no', rejectionReason: '', rejectionOther: '',
                 phone, source: 'website', sourceOther: '', operatorId: owner.id, status: 'new', notes: note, followUpAt: null, amount: 0,
             };
@@ -2421,6 +2424,39 @@ const meLimiter = (0, express_rate_limit_1.default)({
     windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false,
     message: { statusCode: 429, message: 'Juda ko‘p urinish. 15 daqiqadan keyin qayta urinib ko‘ring.' },
 });
+// The website's raw catalog (with slugs and uz/ru/en titles), cached for 10 minutes; [] when unreachable.
+let siteCatalogCache = { at: 0, rows: [] };
+async function siteCatalog() {
+    if (Date.now() - siteCatalogCache.at < 10 * 60_000 && siteCatalogCache.rows.length)
+        return siteCatalogCache.rows;
+    try {
+        const response = await fetch(process.env.PRODUCTS_API_URL || 'https://api.uzautotrailer.uz/products', { signal: AbortSignal.timeout(5000) });
+        const rows = response.ok ? await response.json() : null;
+        if (Array.isArray(rows) && rows.length)
+            siteCatalogCache = { at: Date.now(), rows };
+    }
+    catch { /* keep the old cache */ }
+    return siteCatalogCache.rows;
+}
+// Older website leads carry a placeholder product "Saytdan so‘rov" (id 'site'): replace it with the
+// product named in the lead's notes, or drop it. Safe to run on every start.
+async function fixSitePlaceholderProducts() {
+    const { rows } = await database_1.pool.query(`SELECT id, data FROM leads WHERE data->'products' @> '[{"id":"site"}]'::jsonb`);
+    if (!rows.length)
+        return;
+    const catalog = await siteCatalog();
+    if (!catalog.length)
+        return;
+    let fixed = 0;
+    for (const row of rows) {
+        const rest = (row.data.products || []).filter((p) => p.id !== 'site');
+        const hit = (0, validation_1.matchSiteProduct)(catalog, String(row.data.notes || ''));
+        const products = hit && !rest.some((p) => p.id === hit.id) ? [hit, ...rest] : rest;
+        const r = await database_1.pool.query(`UPDATE leads SET data = jsonb_set(data, '{products}', $1::jsonb) WHERE id = $2 AND data->'products' @> '[{"id":"site"}]'::jsonb`, [JSON.stringify(products), row.id]);
+        fixed += r.rowCount || 0;
+    }
+    console.log('[site-leads] placeholder products fixed', JSON.stringify({ fixed }));
+}
 async function start() {
     const app = await core_1.NestFactory.create(AppModule, {
         rawBody: true,
@@ -2490,6 +2526,8 @@ async function start() {
                 // Keep serving: a failed migration only affects the features that need new columns.
                 console.error('Database migration failed:', String(error?.message || error).slice(0, 300));
             }
+            if (process.env.NODE_ENV !== 'test')
+                fixSitePlaceholderProducts().catch(error => console.error('Site product fix failed:', String(error?.message || error).slice(0, 300)));
         }
     }
     catch (error) {

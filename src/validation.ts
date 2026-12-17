@@ -31,3 +31,19 @@ export function normalizeProducts(raw:any) {
  if(!rows) throw new Error('Unknown products response shape');
  return rows.map((p:any)=>{const n=p.titleUz||p.titleRu||p.titleEn||p.name||p.title||p.name_uz||p.title_uz;const name=typeof n==='string'?n:n?.uz??n?.ru??n?.en;return {id:String(p.id??p._id??p.slug??''),name};}).filter((p:any)=>p.id&&typeof p.name==='string'&&p.name.trim());
 }
+
+// Website forms send the vehicle in one of three languages ("Техника: Мини-грузовик модель – JAC X200 (промтоварный)")
+// and usually the product page link. Find that product in the catalog; null when nothing matches.
+const plain = (s: string) => String(s || '').toLowerCase().replace(/[×х](?=\d)/g, 'x').replace(/ё/g, 'е').replace(/[‘’ʻʼ`']/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+export function matchSiteProduct(rows: any[], text: string): { id: string; name: string } | null {
+ if (!Array.isArray(rows) || !text) return null;
+ const pick = (p: any) => { const name = String(p.titleUz || p.titleRu || p.titleEn || p.name || '').trim(); return p?.id && name ? { id: String(p.id), name: name.slice(0, 250) } : null; };
+ for (const [, slug] of text.matchAll(/\/product\/([a-z0-9-]+)/gi)) { const hit = rows.find(p => p.slug === slug.toLowerCase()); if (hit && pick(hit)) return pick(hit); }
+ const hay = ' ' + plain(text) + ' ';
+ let best: any = null, bestLen = 0;
+ for (const p of rows) for (const title of [p.titleUz, p.titleRu, p.titleEn]) {
+  const t = plain(title);
+  if (t.length >= 4 && t.length > bestLen && hay.includes(' ' + t + ' ')) { best = p; bestLen = t.length; }
+ }
+ return best ? pick(best) : null;
+}

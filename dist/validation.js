@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.leadSchema = exports.salesStages = exports.statuses = void 0;
 exports.normalizeProducts = normalizeProducts;
+exports.matchSiteProduct = matchSiteProduct;
 const zod_1 = require("zod");
 exports.statuses = ['new', 'contacted', 'offer', 'negotiation', 'won', 'lost'];
 // Sales department funnel, for leads handed over to a sales manager.
@@ -14,6 +15,7 @@ exports.leadSchema = zod_1.z.object({
     customerType: zod_1.z.enum(['legal', 'entrepreneur', 'individual', '']),
     products: zod_1.z.array(zod_1.z.object({ id: zod_1.z.string().max(100), name: zod_1.z.string().min(1).max(250) }).strict()).max(30).default([]),
     paymentType: zod_1.z.enum(['cash', 'leasing', 'installment', 'transfer', 'undecided']), offerSent: zod_1.z.enum(['yes', 'no']),
+    // Reasons match the CRM's "Rad etildi" choices; 'other' stays for older leads.
     rejectionReason: zod_1.z.enum(['', 'mistaken', 'expensive', 'price_only', 'no_answer', 'unsuitable', 'not_sales', 'wrong_phone', 'other']).default(''), rejectionOther: zod_1.z.string().trim().max(1000).default(''),
     phone: zod_1.z.string().transform(s => s.replace(/[\s()-]/g, '')).pipe(zod_1.z.string().regex(/^\+\d{9,15}$/, 'Telefonni +998901234567 shaklida kiriting')),
     source: zod_1.z.enum(['website', 'instagram', 'phone', 'telegram', 'visit', 'referral', 'other']), sourceOther: zod_1.z.string().trim().max(200).default(''),
@@ -36,4 +38,28 @@ function normalizeProducts(raw) {
     if (!rows)
         throw new Error('Unknown products response shape');
     return rows.map((p) => { const n = p.titleUz || p.titleRu || p.titleEn || p.name || p.title || p.name_uz || p.title_uz; const name = typeof n === 'string' ? n : n?.uz ?? n?.ru ?? n?.en; return { id: String(p.id ?? p._id ?? p.slug ?? ''), name }; }).filter((p) => p.id && typeof p.name === 'string' && p.name.trim());
+}
+// Website forms send the vehicle in one of three languages ("Техника: Мини-грузовик модель – JAC X200 (промтоварный)")
+// and usually the product page link. Find that product in the catalog; null when nothing matches.
+const plain = (s) => String(s || '').toLowerCase().replace(/[×х](?=\d)/g, 'x').replace(/ё/g, 'е').replace(/[‘’ʻʼ`']/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function matchSiteProduct(rows, text) {
+    if (!Array.isArray(rows) || !text)
+        return null;
+    const pick = (p) => { const name = String(p.titleUz || p.titleRu || p.titleEn || p.name || '').trim(); return p?.id && name ? { id: String(p.id), name: name.slice(0, 250) } : null; };
+    for (const [, slug] of text.matchAll(/\/product\/([a-z0-9-]+)/gi)) {
+        const hit = rows.find(p => p.slug === slug.toLowerCase());
+        if (hit && pick(hit))
+            return pick(hit);
+    }
+    const hay = ' ' + plain(text) + ' ';
+    let best = null, bestLen = 0;
+    for (const p of rows)
+        for (const title of [p.titleUz, p.titleRu, p.titleEn]) {
+            const t = plain(title);
+            if (t.length >= 4 && t.length > bestLen && hay.includes(' ' + t + ' ')) {
+                best = p;
+                bestLen = t.length;
+            }
+        }
+    return best ? pick(best) : null;
 }
