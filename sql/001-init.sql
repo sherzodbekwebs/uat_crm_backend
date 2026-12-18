@@ -123,3 +123,14 @@ DROP TABLE IF EXISTS call_audio;
 DELETE FROM calls WHERE pbx_id LIKE 'web:%';
 ALTER TABLE users DROP COLUMN IF EXISTS sip_password_enc;
 ALTER TABLE users DROP COLUMN IF EXISTS sip_login;
+
+-- Administrators' notification feed: changes that are not a lead's own history
+-- (a lead deleted, users added, changed or removed). Lead changes come from lead_events.
+CREATE TABLE IF NOT EXISTS admin_events (
+ id BIGSERIAL PRIMARY KEY, actor_id INTEGER REFERENCES users(id), lead_id UUID, lead_name TEXT,
+ description TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS admin_events_created_idx ON admin_events(created_at);
+CREATE INDEX IF NOT EXISTS lead_events_created_idx ON lead_events(created_at);
+-- When the administrator last opened the notifications; newer changes by others count as unread.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS activity_seen_at TIMESTAMPTZ;

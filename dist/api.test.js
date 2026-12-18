@@ -278,6 +278,21 @@ const pg_1 = __importDefault(require("pg"));
         const id = created.data.id;
         strict_1.default.equal(created.data.version, 1);
         strict_1.default.equal((await req('/leads')).data.length, 1);
+        // Administrators' notifications: lead history plus admin actions, newest first; others get 403.
+        const feed = await req('/admin/activity');
+        strict_1.default.equal(feed.status, 200, JSON.stringify(feed.data));
+        const lines = feed.data.items.map((i) => i.description);
+        strict_1.default.ok(lines.some((l) => l.startsWith('Lead o‘chirildi: Faqat Ism')), lines.join(' | '));
+        strict_1.default.ok(lines.some((l) => l.startsWith('Yangi foydalanuvchi: Operator Two')));
+        strict_1.default.ok(lines.some((l) => l.includes('parol o‘zgartirildi')));
+        strict_1.default.ok(feed.data.items.some((i) => i.kind === 'lead' && i.leadId === id && i.leadName === 'Test Mijoz'));
+        strict_1.default.ok(feed.data.items.every((i, n, all) => !n || new Date(all[n - 1].createdAt) >= new Date(i.createdAt)));
+        strict_1.default.equal(feed.data.unread, 0); // all of it was done by this administrator
+        strict_1.default.equal((await req('/admin/activity?before=not-a-date')).status, 400);
+        strict_1.default.equal((await req('/admin/activity/seen', 'POST', {})).status, 201);
+        token = staffLogin.data.token;
+        strict_1.default.equal((await req('/admin/activity')).status, 403);
+        token = adminToken;
         const update = await req('/leads/' + id, 'PUT', { ...d, status: 'won', amount: 1000000, version: 1 });
         strict_1.default.equal(update.status, 200);
         strict_1.default.equal(update.data.version, 2);

@@ -40,6 +40,13 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { z } from 'zod';
 
 import { pool, migrate } from './database';
+
+const ROLE_NAMES: Record<string, string> = { admin: 'Administrator', operator: 'Operator', sales: 'Sotuv menejeri' };
+// Writes a line to the administrators' notification feed. Never fails the action it describes.
+async function logAdmin(actorId: number, description: string, leadId: string | null = null, leadName: string | null = null) {
+  try { await pool.query('INSERT INTO admin_events (actor_id, lead_id, lead_name, description) VALUES ($1, $2, $3, $4)', [actorId, leadId, leadName, description.slice(0, 500)]); }
+  catch (error: any) { console.error('[admin_events]', error?.message || error); }
+}
 import { pbxConfig, verifyPbxSignature, sipPassword, recordingUrl, normalizePhone, phoneKey } from './pbx';
 import { leadSchema, normalizeProducts, matchSiteProduct } from './validation';
 import { PRIVACY_HTML, DATA_DELETION_HTML } from './legal';
@@ -1765,7 +1772,9 @@ class ApiController {
     }).strict(), body);
     const passwordHash = await hash(data.password, 12);
     try {
-      return (await pool.query('INSERT INTO users(username,name,role,password_hash) VALUES($1,$2,$3,$4) RETURNING id,username,name,role', [data.username,data.name,data.role,passwordHash])).rows[0];
+      const created = (await pool.query('INSERT INTO users(username,name,role,password_hash) VALUES($1,$2,$3,$4) RETURNING id,username,name,role', [data.username,data.name,data.role,passwordHash])).rows[0];
+      await logAdmin(req.user.id, `Yangi foydalanuvchi: ${data.name} (@${data.username}, ${ROLE_NAMES[data.role]})`);
+      return created;
     } catch (error: any) {
       if (error.code === '23505') throw new ConflictException('Bu login band');
       throw error;
@@ -1786,6 +1795,7 @@ class ApiController {
       await client.query('SELECT pg_advisory_xact_lock(8241002)');
       const actor = (await client.query('SELECT role FROM users WHERE id=$1',[req.user.id])).rows[0];
       if (actor?.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
+      const before = (await client.query('SELECT name, role, sip_extension FROM users WHERE id=$1 AND deleted_at IS NULL', [id])).rows[0];
       if (data.sipExtension) {
         const taken = await client.query('SELECT 1 FROM users WHERE sip_extension = $1 AND id <> $2 AND deleted_at IS NULL', [data.sipExtension, id]);
         if (taken.rowCount) throw new ConflictException('Bu ichki raqam boshqa foydalanuvchiga biriktirilgan');
@@ -1794,7 +1804,14 @@ class ApiController {
         'UPDATE users SET name=$1,role=$2,password_hash=COALESCE($3,password_hash),sip_extension=CASE WHEN $5::boolean THEN $6::text ELSE sip_extension END WHERE id=$4 AND deleted_at IS NULL RETURNING id,username,name,role,sip_extension AS "sipExtension"',
         [data.name,data.role,passwordHash,id,data.sipExtension!==undefined,data.sipExtension ?? null]);
       if (!result.rowCount) throw new NotFoundException('Foydalanuvchi topilmadi');
+      const changes = [
+        before.name !== data.name && `ism: ${before.name} → ${data.name}`,
+        before.role !== data.role && `huquq: ${ROLE_NAMES[before.role] || before.role} → ${ROLE_NAMES[data.role]}`,
+        data.sipExtension !== undefined && (before.sip_extension || null) !== (data.sipExtension || null) && `ichki raqam: ${before.sip_extension || '—'} → ${data.sipExtension || '—'}`,
+        passwordHash && 'parol o‘zgartirildi',
+      ].filter(Boolean);
       await client.query('COMMIT');
+      if (changes.length) await logAdmin(req.user.id, `Foydalanuvchi ${data.name}: ${changes.join(', ')}`);
       return result.rows[0];
     } catch(error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
@@ -1847,6 +1864,7 @@ class ApiController {
       }
       await client.query('UPDATE users SET deleted_at = NOW(), username = $1, sip_extension = NULL WHERE id = $2', [`${target.username}#deleted-${id}`, id]);
       await client.query('COMMIT');
+      await logAdmin(req.user.id, `Foydalanuvchi o‘chirildi: ${target.name} (@${target.username})` + (heir ? `, leadlari ${heir.name}ga o‘tkazildi` : ''));
       return { ok: true, transferred: owned.rowCount || 0, transferTo: heir?.id ?? null };
     } catch (error) {
       await client.query('ROLLBACK');
@@ -1854,6 +1872,45 @@ class ApiController {
     } finally {
       client.release();
     }
+  }
+
+  // Administrators' notifications: every lead change (lead_events) and admin action (admin_events),
+  // newest first. ?before=<ISO time> pages back. "unread" counts changes by others since the last visit.
+  @Get('admin/activity')
+  @UseGuards(AuthGuard)
+  async activity(@Query('before') rawBefore: string, @Req() req: AuthRequest) {
+    if (req.user.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
+    const before = rawBefore ? new Date(rawBefore) : null;
+    if (before && Number.isNaN(before.getTime())) throw new BadRequestException('Noto‘g‘ri sana');
+    const LIMIT = 40;
+    const cut = before ? ' AND e.created_at < $1' : '';
+    const args = before ? [before] : [];
+    const leadRows = (await pool.query(
+      `SELECT e.id, e.lead_id AS "leadId", l.data->>'fullName' AS "leadName", e.description, e.created_at AS "createdAt", e.actor_id AS "actorId", u.name AS actor
+       FROM lead_events e JOIN leads l ON l.id = e.lead_id LEFT JOIN users u ON u.id = e.actor_id
+       WHERE true${cut} ORDER BY e.created_at DESC, e.id DESC LIMIT ${LIMIT}`, args)).rows.map((r: any) => ({ ...r, key: 'l' + r.id, kind: 'lead' }));
+    const adminRows = (await pool.query(
+      `SELECT e.id, e.lead_id AS "leadId", e.lead_name AS "leadName", e.description, e.created_at AS "createdAt", e.actor_id AS "actorId", u.name AS actor
+       FROM admin_events e LEFT JOIN users u ON u.id = e.actor_id
+       WHERE true${cut} ORDER BY e.created_at DESC, e.id DESC LIMIT ${LIMIT}`, args)).rows.map((r: any) => ({ ...r, key: 'a' + r.id, kind: 'admin' }));
+    const items = [...leadRows, ...adminRows]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, LIMIT)
+      .map(({ id, ...item }) => item);
+    const seenRow = (await pool.query('SELECT activity_seen_at AS seen FROM users WHERE id = $1', [req.user.id])).rows[0];
+    const seenAt = seenRow?.seen || new Date(Date.now() - 864e5);
+    const unreadOf = async (table: string) => Number((await pool.query(
+      `SELECT count(*)::int AS n FROM ${table} WHERE created_at > $1 AND (actor_id IS NULL OR actor_id <> $2)`, [seenAt, req.user.id])).rows[0]?.n || 0);
+    const unread = (await unreadOf('lead_events')) + (await unreadOf('admin_events'));
+    return { items, unread, seenAt, more: leadRows.length === LIMIT || adminRows.length === LIMIT };
+  }
+
+  @Post('admin/activity/seen')
+  @UseGuards(AuthGuard)
+  async activitySeen(@Req() req: AuthRequest) {
+    if (req.user.role !== 'admin') throw new ForbiddenException('Administrator huquqi talab qilinadi');
+    await pool.query('UPDATE users SET activity_seen_at = NOW() WHERE id = $1', [req.user.id]);
+    return { ok: true };
   }
 
   @Get('catalog')
@@ -2036,7 +2093,7 @@ class ApiController {
     const id = parse(idSchema, rawId);
     const { rows } = await pool.query('DELETE FROM leads WHERE id = $1 RETURNING id, data', [id]);
     if (!rows[0]) throw new NotFoundException('Lead topilmadi');
-    // There is no audit table; keep a trace in the server log.
+    await logAdmin(req.user.id, `Lead o‘chirildi: ${rows[0].data?.fullName || ''} (${rows[0].data?.phone || ''})`, null, rows[0].data?.fullName || null);
     console.log('[leads] deleted', JSON.stringify({ id, by: req.user.id, name: rows[0].data?.fullName, at: new Date().toISOString() }));
     return { ok: true };
   }

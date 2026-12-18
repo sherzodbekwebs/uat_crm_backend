@@ -183,6 +183,18 @@ test('Authenticated lead lifecycle, validation, conflict and history', async () 
         assert.equal((await req('/leads', 'POST', { ...d, operatorId: 999 })).status, 400);
         const created = await req('/leads', 'POST', d); assert.equal(created.status, 201); const id = created.data.id; assert.equal(created.data.version, 1);
         assert.equal((await req('/leads')).data.length, 1);
+        // Administrators' notifications: lead history plus admin actions, newest first; others get 403.
+        const feed = await req('/admin/activity'); assert.equal(feed.status, 200, JSON.stringify(feed.data));
+        const lines = feed.data.items.map((i: any) => i.description);
+        assert.ok(lines.some((l: string) => l.startsWith('Lead o‘chirildi: Faqat Ism')), lines.join(' | '));
+        assert.ok(lines.some((l: string) => l.startsWith('Yangi foydalanuvchi: Operator Two')));
+        assert.ok(lines.some((l: string) => l.includes('parol o‘zgartirildi')));
+        assert.ok(feed.data.items.some((i: any) => i.kind === 'lead' && i.leadId === id && i.leadName === 'Test Mijoz'));
+        assert.ok(feed.data.items.every((i: any, n: number, all: any[]) => !n || new Date(all[n - 1].createdAt) >= new Date(i.createdAt)));
+        assert.equal(feed.data.unread, 0); // all of it was done by this administrator
+        assert.equal((await req('/admin/activity?before=not-a-date')).status, 400);
+        assert.equal((await req('/admin/activity/seen', 'POST', {})).status, 201);
+        token = staffLogin.data.token; assert.equal((await req('/admin/activity')).status, 403); token = adminToken;
         const update = await req('/leads/' + id, 'PUT', { ...d, status: 'won', amount: 1000000, version: 1 }); assert.equal(update.status, 200); assert.equal(update.data.version, 2);
         assert.equal((await req('/leads/' + id, 'PUT', { ...d, status: 'contacted', version: 1 })).status, 409);
         assert.equal((await req('/leads/' + id, 'PUT', { ...d, status: 'lost', version: 2 })).status, 400);
